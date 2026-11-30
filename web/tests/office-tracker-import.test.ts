@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  OFFICE_TRACKER_APP_ACTIVE_REASON,
   OFFICE_TRACKER_REASON_PREFIX,
   parseCsvText,
   parseOfficeTrackerCsv,
@@ -224,32 +223,7 @@ describe("planOfficeTrackerImport", () => {
     expect(second.counts.daysSkippedAlreadyImported).toBe(2);
   });
 
-  it("an omitted or empty skip list plans the same days as today", () => {
-    const rows = [dayRow("phone.user@pwc.com", "2026-10-22")];
-    const input = {
-      rows,
-      existingUsers: [
-        {
-          id: "u1",
-          email: "phone.user@pwc.com",
-          role: "user" as const,
-          timezone: "Asia/Kolkata",
-          homeOfficeId: "office-1",
-          deactivated: false,
-        },
-      ],
-      visitsByUserId: new Map<string, ExistingVisit[]>(),
-      now: NOW,
-    };
-    const omitted = plan(input);
-    expect(omitted.daysToInsert.map((d) => d.dayKey)).toEqual(["2026-10-22"]);
-    expect(omitted.counts.daysSkippedAppActive).toBeUndefined();
-    expect(omitted.counts.usersSkippedAppActive).toBeUndefined();
-    expect(plan({ ...input, skipEmails: new Set<string>() })).toEqual(omitted);
-    expect(plan({ ...input, skipEmails: [] })).toEqual(omitted);
-  });
-
-  it("skips every tracker day for an active-app email and still inserts everyone else", () => {
+  it("never skips a person for having the phone app: they get every missing day", () => {
     const phone: ExistingUser = {
       id: "phone",
       email: "phone.user@pwc.com",
@@ -291,28 +265,93 @@ describe("planOfficeTrackerImport", () => {
         ],
       ]),
       now: NOW,
-      skipEmails: ["Phone.User@pwc.com"],
     });
 
     expect(result.daysToInsert.map((d) => `${d.email} ${d.dayKey}`)).toEqual([
+      "phone.user@pwc.com 2026-10-20",
+      "phone.user@pwc.com 2026-10-21",
       "other@pwc.com 2026-10-22",
       "new.person@pwc.com 2026-10-21",
     ]);
     expect(result.usersToCreate.map((u) => u.email)).toEqual(["new.person@pwc.com"]);
-    expect(result.usersToAttachHomeOffice).toEqual([]);
-    expect(result.skippedUsers).toEqual([
-      { email: "phone.user@pwc.com", reason: OFFICE_TRACKER_APP_ACTIVE_REASON },
-    ]);
-    expect(result.issues.filter((issue) => issue.email === "phone.user@pwc.com")).toEqual([]);
-    expect(result.counts.usersSkippedAppActive).toBe(1);
-    expect(result.counts.daysSkippedAppActive).toBe(3);
+    expect(result.usersToAttachHomeOffice).toEqual(["phone"]);
+    expect(result.skippedUsers).toEqual([]);
     expect(result.counts.daysSkippedHasVisit).toBe(1);
-    expect(result.counts.daysSkippedTodayOrLater).toBe(0);
-    expect(result.counts.usersMatched).toBe(1);
-    expect(result.counts.usersSkipped).toBe(1);
+    expect(result.counts.daysSkippedTodayOrLater).toBe(1);
+    expect(result.counts.daysDuplicateInCsv).toBe(1);
+    expect(result.counts.usersMatched).toBe(2);
+    expect(result.counts.usersSkipped).toBe(0);
+    expect(result.counts).not.toHaveProperty("usersSkippedAppActive");
+    expect(result.counts).not.toHaveProperty("daysSkippedAppActive");
   });
 
-  it("keeps a deactivated account on the deactivated reason when that email is also in the skip list", () => {
+  it("skips a day an admin deleted and still adds the person's other days", () => {
+    const user: ExistingUser = {
+      id: "u1",
+      email: "deleted.day@pwc.com",
+      role: "user",
+      timezone: "Asia/Kolkata",
+      homeOfficeId: "office-1",
+      deactivated: false,
+    };
+    // Admin deleted the local day 2026-10-20 in Asia/Kolkata: [Oct 19 18:30Z, Oct 20 18:30Z).
+    const deletedDay = { startMs: Date.parse("2026-10-19T18:30:00Z"), endMs: Date.parse("2026-10-20T18:30:00Z") };
+    const rows = [
+      dayRow("deleted.day@pwc.com", "2026-10-19"),
+      dayRow("deleted.day@pwc.com", "2026-10-20"),
+      dayRow("deleted.day@pwc.com", "2026-10-21"),
+    ];
+    const result = plan({
+      rows,
+      existingUsers: [user],
+      visitsByUserId: new Map(),
+      adminDeletedWindowsByUserId: new Map([["u1", [deletedDay]]]),
+      now: NOW,
+    });
+    expect(result.daysToInsert.map((d) => d.dayKey)).toEqual(["2026-10-19", "2026-10-21"]);
+    expect(result.counts.daysSkippedAdminDeleted).toBe(1);
+    expect(result.counts.daysSkippedHasVisit).toBe(0);
+  });
+
+  it("applies an admin-deleted window only to that person", () => {
+    const base = { role: "user", timezone: "Asia/Kolkata", homeOfficeId: "o", deactivated: false };
+    const deletedDay = { startMs: Date.parse("2026-10-19T18:30:00Z"), endMs: Date.parse("2026-10-20T18:30:00Z") };
+    const result = plan({
+      rows: [dayRow("a@pwc.com", "2026-10-20"), dayRow("b@pwc.com", "2026-10-20")],
+      existingUsers: [
+        { id: "a", email: "a@pwc.com", ...base },
+        { id: "b", email: "b@pwc.com", ...base },
+      ],
+      visitsByUserId: new Map(),
+      adminDeletedWindowsByUserId: new Map([["a", [deletedDay]]]),
+      now: NOW,
+    });
+    expect(result.daysToInsert.map((d) => d.email)).toEqual(["b@pwc.com"]);
+    expect(result.counts.daysSkippedAdminDeleted).toBe(1);
+  });
+
+  it("an adjacent deleted day does not block the neighbouring day (half-open window)", () => {
+    const user: ExistingUser = {
+      id: "u1",
+      email: "edge@pwc.com",
+      role: "user",
+      timezone: "Asia/Kolkata",
+      homeOfficeId: "o",
+      deactivated: false,
+    };
+    const deletedDay = { startMs: Date.parse("2026-10-19T18:30:00Z"), endMs: Date.parse("2026-10-20T18:30:00Z") };
+    const result = plan({
+      rows: [dayRow("edge@pwc.com", "2026-10-21")],
+      existingUsers: [user],
+      visitsByUserId: new Map(),
+      adminDeletedWindowsByUserId: new Map([["u1", [deletedDay]]]),
+      now: NOW,
+    });
+    expect(result.daysToInsert.map((d) => d.dayKey)).toEqual(["2026-10-21"]);
+    expect(result.counts.daysSkippedAdminDeleted).toBe(0);
+  });
+
+  it("keeps a deactivated account on the deactivated reason", () => {
     const result = plan({
       rows: [dayRow("gone@pwc.com", "2026-10-20")],
       existingUsers: [
@@ -327,15 +366,12 @@ describe("planOfficeTrackerImport", () => {
       ],
       visitsByUserId: new Map(),
       now: NOW,
-      skipEmails: ["gone@pwc.com"],
     });
     expect(result.daysToInsert).toHaveLength(0);
     expect(result.usersToCreate).toHaveLength(0);
     expect(result.skippedUsers).toEqual([
       { email: "gone@pwc.com", reason: "Account is deactivated in Office Presence" },
     ]);
-    expect(result.counts.usersSkippedAppActive).toBe(0);
-    expect(result.counts.daysSkippedAppActive).toBe(0);
   });
 });
 
@@ -345,29 +381,33 @@ describe("office tracker sync status copy", () => {
       dayKey: "2026-11-16",
       visitsInserted: 4,
       usersSkippedAppActive: 2,
-      counts: { usersSkippedAppActive: 9 },
+      counts: { daysSkippedAdminDeleted: 3 },
     });
+    // Old rows may still carry usersSkippedAppActive; it is ignored.
     expect(summary).toEqual({
       dayKey: "2026-11-16",
       daysAdded: 4,
-      usersSkippedAppActive: 2,
+      daysSkippedAdminDeleted: 3,
     });
     const line = formatOfficeTrackerSyncStatus({
       dateLabel: summary.dayKey ?? "",
       daysAdded: summary.daysAdded,
-      usersSkippedAppActive: summary.usersSkippedAppActive,
     });
-    expect(line).toBe(
-      "Last automatic sync: 2026-11-16. 4 days added. 2 users skipped because the app is active.",
+    expect(line).toBe("Last automatic sync: 2026-11-16. 4 days added.");
+    expect(formatOfficeTrackerSyncStatus({ dateLabel: "2026-11-16", daysAdded: 1 })).toBe(
+      "Last automatic sync: 2026-11-16. 1 day added.",
     );
-    expect(formatOfficeTrackerSyncStatus({
-      dateLabel: "2026-11-16",
-      daysAdded: 1,
-      usersSkippedAppActive: 1,
-    })).toBe(
-      "Last automatic sync: 2026-11-16. 1 day added. 1 user skipped because the app is active.",
-    );
+    expect(line).not.toMatch(/skipped|app is active/i);
     expect(OFFICE_TRACKER_SYNC_EMPTY_LABEL).toBe("No automatic sync yet.");
     expect(`${line}${OFFICE_TRACKER_SYNC_EMPTY_LABEL}`).not.toMatch(/[\u2013\u2014]/);
+  });
+
+  it("reads an old audit row that has no new fields", () => {
+    expect(readOfficeTrackerSyncAudit({ dayKey: "2026-11-10", visitsInserted: 2 })).toEqual({
+      dayKey: "2026-11-10",
+      daysAdded: 2,
+      daysSkippedAdminDeleted: 0,
+    });
+    expect(readOfficeTrackerSyncAudit(null)).toEqual({ dayKey: null, daysAdded: 0, daysSkippedAdminDeleted: 0 });
   });
 });

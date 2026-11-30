@@ -34,20 +34,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-/** People whose phone app is installed and has checked in at least once. */
-async function emailsWithActiveApp(): Promise<Set<string>> {
-  const tokens = await prisma.deviceToken.findMany({
-    where: { revokedAt: null, lastSeenAt: { not: null } },
-    select: { user: { select: { email: true } } },
-  });
-  const emails = new Set<string>();
-  for (const token of tokens) {
-    const email = token.user.email.trim().toLowerCase();
-    if (email) emails.add(email);
-  }
-  return emails;
-}
-
 async function handle(request: Request) {
   if (!authorized(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -70,7 +56,7 @@ async function handle(request: Request) {
         alreadySynced: true,
         dayKey,
         visitsInserted: summary.daysAdded,
-        usersSkippedAppActive: summary.usersSkippedAppActive,
+        daysSkippedAdminDeleted: summary.daysSkippedAdminDeleted,
         counts: previous.counts ?? null,
         previous,
       });
@@ -107,12 +93,10 @@ async function handle(request: Request) {
   }
 
   try {
-    const skipEmails = await emailsWithActiveApp();
     const report = await runOfficeTrackerImport({
       adminId: null,
       csv,
       dryRun: false,
-      skipEmails,
       auditAction: OFFICE_TRACKER_SYNC_AUDIT_ACTION,
     });
     return NextResponse.json({ ok: true, alreadySynced: false, dayKey, ...report });
@@ -125,7 +109,10 @@ async function handle(request: Request) {
   }
 }
 
-/** Daily Office Tracker pull. Not called from presence-ping or correction-digest. */
+/**
+ * Nightly Office Tracker pull (GitHub Actions). Adds days where this app has no visit
+ * and no admin day delete. Having the phone app installed does not skip a person.
+ */
 export async function POST(request: Request) {
   return handle(request);
 }
