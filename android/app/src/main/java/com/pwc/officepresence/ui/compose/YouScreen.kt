@@ -70,7 +70,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.concurrent.thread
 
-private enum class YouSub { Main, Devices, Corrections, Notifications, Rules, Nicknames, Profile, ViewAs, Privacy }
+private enum class YouSub { Main, Devices, Corrections, Notifications, Rules, Nicknames, Profile, ViewAs, Privacy, TodayStyle }
 
 @Composable
 fun YouScreen(
@@ -105,6 +105,7 @@ fun YouScreen(
             onOpenDeveloper = onOpenDeveloper,
             onSignOut = onSignOut,
             onPrivacy = { sub = YouSub.Privacy },
+            onTodayStyle = { sub = YouSub.TodayStyle },
         )
         YouSub.Privacy -> PrivacyScreen(
             repo = repo,
@@ -125,6 +126,11 @@ fun YouScreen(
         YouSub.Rules -> RulesScreen(prefs = prefs, onBack = { sub = YouSub.Main })
         YouSub.Nicknames -> NicknamesScreen(repo = repo, prefs = prefs, onBack = { sub = YouSub.Main })
         YouSub.Profile -> ProfileScreen(repo = repo, prefs = prefs, onBack = { sub = YouSub.Main })
+        YouSub.TodayStyle -> TodayStylePickerScreen(
+            selectedId = prefs.todayStyle,
+            onBack = { sub = YouSub.Main },
+            onSelect = { prefs.todayStyle = it.id },
+        )
         YouSub.ViewAs -> ViewAsChooseScreen(
             repo = repo,
             prefs = prefs,
@@ -151,6 +157,7 @@ private fun YouMain(
     onOpenDeveloper: () -> Unit,
     onSignOut: () -> Unit,
     onPrivacy: () -> Unit,
+    onTodayStyle: () -> Unit,
 ) {
     val p = LocalOpPalette.current
     val ctx = LocalContext.current
@@ -348,6 +355,12 @@ private fun YouMain(
             )
             DividerLine()
             SettingsRow("Rules", value = "Read only", onClick = onRules)
+            DividerLine()
+            SettingsRow(
+                title = "Today style",
+                value = TodayStyle.fromId(prefs.todayStyle).label,
+                onClick = onTodayStyle,
+            )
             DividerLine()
             SettingsRow(
                 title = "Theme",

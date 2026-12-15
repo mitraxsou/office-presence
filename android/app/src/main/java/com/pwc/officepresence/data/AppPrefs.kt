@@ -276,6 +276,16 @@ class AppPrefs(context: Context) {
         get() = int("gapMinutes", 15)
         set(v) = putInt("gapMinutes", v)
 
+    /** Visits shorter than this are merged or left out. From sync policy, default 5. */
+    var minVisitMinutes: Int
+        get() = int("minVisitMinutes", 5)
+        set(v) = putInt("minVisitMinutes", v)
+
+    /** Join a short visit to a same-office visit this close. From sync policy, default 15. */
+    var mergeWindowMinutes: Int
+        get() = int("mergeWindowMinutes", 15)
+        set(v) = putInt("mergeWindowMinutes", v)
+
     var dayHours: Float
         get() = float("dayHours", 5f)
         set(v) = putFloat("dayHours", v)
@@ -500,10 +510,43 @@ class AppPrefs(context: Context) {
         get() = prefs.getLong("lastReliableSampleAtMs", 0L)
         set(v) = prefs.edit().putLong("lastReliableSampleAtMs", v).apply()
 
-    /** Local YYYY-MM-DD whose midnight bookkeeping split was queued. */
-    var lastMidnightSplitDay: String
-        get() = str("lastMidnightSplitDay", "")
-        set(v) = putStr("lastMidnightSplitDay", v)
+    /**
+     * Office id of the latest accurate sample. Empty when that sample was outside.
+     * A coarse geofence exit does not clear lastSampleOfficeId.
+     */
+    var lastReliableSampleOfficeId: String
+        get() = str("lastReliableSampleOfficeId", "")
+        set(v) = putStr("lastReliableSampleOfficeId", v)
+
+    /** Epoch ms of the latest good fix that was inside an office. 0 until one arrives. */
+    var lastInsideFixAtMs: Long
+        get() = prefs.getLong("lastInsideFixAtMs", 0L)
+        set(v) = prefs.edit().putLong("lastInsideFixAtMs", v).apply()
+
+    /** Epoch ms of a geofence exit waiting for the 2 minute check. 0 when none is waiting. */
+    var pendingExitAtMs: Long
+        get() = prefs.getLong("pendingExitAtMs", 0L)
+        set(v) = prefs.edit().putLong("pendingExitAtMs", v).apply()
+
+    var pendingExitOfficeId: String
+        get() = str("pendingExitOfficeId", "")
+        set(v) = putStr("pendingExitOfficeId", v)
+
+    var pendingExitLat: String
+        get() = str("pendingExitLat", "")
+        set(v) = putStr("pendingExitLat", v)
+
+    var pendingExitLng: String
+        get() = str("pendingExitLng", "")
+        set(v) = putStr("pendingExitLng", v)
+
+    var pendingExitAccuracy: String
+        get() = str("pendingExitAccuracy", "")
+        set(v) = putStr("pendingExitAccuracy", v)
+
+    var pendingExitMock: Boolean
+        get() = bool("pendingExitMock", false)
+        set(v) = putBool("pendingExitMock", v)
 
     /** Human-readable geofence registration status for the home screen. */
     var geofenceStatus: String
@@ -658,6 +701,9 @@ class AppPrefs(context: Context) {
             timezone = timezone,
             fenceRadiusMeters = fenceRadius.toDouble(),
             sampleIntervalMinutes = if (testing) 0 else sampleIntervalMinutes,
+            // Fast test visits last a few seconds, so short-visit cleanup stays off.
+            minVisitMinutes = if (testing) 0 else minVisitMinutes,
+            mergeWindowMinutes = mergeWindowMinutes,
         )
     }
 

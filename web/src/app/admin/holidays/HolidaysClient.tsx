@@ -184,11 +184,11 @@ export default function HolidaysClient({ year: initialYear, pointsTarget }: { ye
             <tbody>
               {groups.map((g) => (
                 <tr key={g.key}>
-                  <td>{dayLabel(g.dayKey)}</td>
-                  <td>{g.name}</td>
-                  <td>{g.allOffices ? "All offices" : g.offices.join(", ")}</td>
-                  <td>{isWeekend(g.dayKey) ? <span className="op-ink2">Weekend, no effect</span> : "Weekday"}</td>
-                  <td className="r">
+                  <td data-label="Date">{dayLabel(g.dayKey)}</td>
+                  <td data-label="Name">{g.name}</td>
+                  <td data-label="Applies to">{g.allOffices ? "All offices" : g.offices.join(", ")}</td>
+                  <td data-label="Working day?">{isWeekend(g.dayKey) ? <span className="op-ink2">Weekend, no effect</span> : "Weekday"}</td>
+                  <td className="r" data-label="">
                     <button type="button" className="btn btn-ghost" style={{ fontSize: 13 }} onClick={() => void remove(g)}>
                       Delete
                     </button>
@@ -357,8 +357,8 @@ function ImportModal({ onClose, onImported }: { onClose: () => void; onImported:
                   <tbody>
                     {result.problems.map((p) => (
                       <tr key={`${p.line}-${p.error}`}>
-                        <td className="tab">{p.line}</td>
-                        <td>{p.error}</td>
+                        <td className="tab" data-label="Line">{p.line}</td>
+                        <td data-label="Problem">{p.error}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -5,8 +5,8 @@
 | Product | Office Presence (PwC internal pilot) |
 | Components | Android app (`com.pwc.officepresence`, Kotlin + Jetpack Compose) and Web app + API (Next.js App Router, Prisma, hosted on Vercel) |
 | Production web | `https://office-presence-psi.vercel.app` (hard-coded in two places, see Gaps) |
-| Current releases | Android 2.1.0 (versionCode 16). Web package `office-presence-web` 0.1.0 |
-| Doc version | 1.16 |
+| Current releases | Android 2.1.2 (versionCode 18). Web package `office-presence-web` 0.1.0 |
+| Doc version | 1.20 |
 | Last reviewed against code | 18 Nov 2026 (Android and web sources up to 16 Nov 2026, plus `schema.prisma`, `build.gradle.kts`, `package.json`) |
 | Owner | _fill in_ |
 
@@ -33,7 +33,7 @@
 
 Office Presence records when an employee is physically at a PwC office, using the phone's location, and turns that into **office points** for the month. Each person has a monthly points target set by the admin (default 8). Employees see their status, month and year on the phone and the website. Admins see a live roster, approve corrections, manage users and offices, and set the rules.
 
-For people who have not installed the phone app, visits are back-filled once a day from a separate system called **Office Tracker**.
+A nightly job fills missing office days in both directions with a separate system called **Office Tracker** (laptop agent). Days this app has no visit for are back-filled from the Tracker, including for people who use the phone app. Days only the phone recorded are sent to the Tracker. A laptop that was only active, with no office signal, never counts.
 
 ## A2. Glossary
 
@@ -73,7 +73,7 @@ flowchart LR
   API --> R[recomputeUserPresence\nvisits, points, status]
   R --> DB
   Phone -->|GET /api/me/sync| API
-  OT[Office Tracker daily CSV] -->|cron office-tracker-sync| API
+  OT[Office Tracker nightly CSV] -->|cron office-tracker-sync| API
   API -->|Teams via Power Automate| T[Teams messages: OTP, alerts, digest]
   API -->|Firebase Cloud Messaging| Phone
 ```
@@ -83,7 +83,7 @@ flowchart LR
 3. **Geofence exit** with good accuracy (better than 15 m) records `exit`, shows "left" notification and stops the service. A coarse exit is ignored, because the server keeps a visit open until the gap passes anyway.
 4. **ArrivalDetect** takes one fix when the app opens or the phone boots, so someone already inside shows as In.
 5. **Hourly presence ping**: an external cron calls the server, which sends an FCM `presence_check` to phones that have not been seen in 20 minutes (Mon to Fri, 09:00 to 19:00 in policy timezone). The phone takes one fix.
-6. **Midnight split**: if the person is inside at local midnight, the service writes a `check_out` and `check_in` at the boundary so each day is counted separately.
+6. **Midnight split**: if the person is inside at local midnight, the service writes a `check_out` and `check_in` at the boundary so each day is counted separately. From 2.1.1 it does this only after a fresh inside sample (within the continue window). A stale sample does not write a midnight `check_out`.
 7. Events queue locally and upload in batches of up to 100 to `/api/ingest`. Sample-only batches do a cheap status update. Any other event type triggers a full month recompute. After HTTP 200 the phone marks the whole batch sent, even when some events were ignored.
 8. **Ingest trust** (`lib/ingest-trust.ts`, decided once at ingest and stored on `PresenceEvent.trusted` / `rejectReason`). Only a device token or a full view-as session may ingest; a web cookie gets 403 "Only the phone app can send presence". Per event:
    - More than 2 minutes in the future: skipped (`future`), not stored.
@@ -102,6 +102,9 @@ The same algorithm is duplicated in Kotlin (`presence/VisitCalculator.kt`) so th
 - A fix counts as inside an office when its accuracy is within the policy fence radius and it is within that office's radius. If several offices match, the nearest wins.
 - A visit opens on the first inside event and stays open while inside evidence keeps arriving within the gap (plus one sample interval of tolerance).
 - An `exit` does not close the visit immediately. It closes only if no inside evidence arrives within the gap. A `check_out` closes immediately.
+- A late `check_out` (after the continue window, gap plus one sample interval, since the last inside sample or enter) ends the visit at that last inside sample or enter, not at the `check_out` time. A short stop no longer runs hours to midnight. A visit with only a `check_in` (no sample or enter) still ends at the `check_out` time.
+- A sample whose coordinates miss every office fence is not inside, even when it carries an `officeLocationId`. A sample with no coordinates still counts.
+- Points stay one per office per day (the highest office of the day, see below).
 - Moving to a different office closes the first visit and opens a new one. Travel time between offices does not count.
 - Visits are split at local midnight.
 - Admin visits replace phone evidence for the whole day they cover.
@@ -168,7 +171,8 @@ The app has five tabs at the bottom: **Today, Month, Year, Colleagues, You**.
 ### Today
 | Element | What it does |
 |---|---|
-| Status card | **In** at an office with "Since hh:mm", or **Out**. "Checking location" while the first fix arrives. |
+| Status card | **In** at an office with "Since hh:mm", or **Out**. "Checking location" while the first fix arrives. Drawn in the Today style chosen in You (8 styles, default Building badge). |
+| Office stays | One row per office stay today, each with office name and its own In and Out time (`OfficeStays.kt`). |
 | Check now | Takes one GPS fix immediately and syncs. Short cooldown applies. |
 | Today's visits | Each visit with office, In and Out time, "Still In" for an open visit, "Edited by you" if corrected. "Total today". Note: travel between offices is not counted. |
 | Fix today | Edit today directly: **Change office**, **Split visit**, **Remove visit**, **Add a visit**, set In/Out times, add a **Reason**, then **Save changes**. Result is either "Today updated. Admins can see this change." (auto approved) or "Sent for approval." |
@@ -207,7 +211,7 @@ List of colleagues who **share** their status, grouped In and Out, with search. 
 | Office nicknames | Personal name for an office. Only you see it. Colleagues still see the admin name. |
 | Suggest an office | Name + address. Becomes a pending office that an admin approves. |
 | Rules | Read-only view of the admin rules (gap, suggested hours, target, timezone, fence radius, sample interval, correction approval settings). |
-| Today style | Visual style of the In/Out card. |
+| Today style | Picker with eight In/Out card styles (`TodayStyle.kt`, `TodayStylePicker.kt`). Saved in the existing `todayStyle` preference on this phone. Default `building_badge`. |
 | Theme | Light, Dark, System. |
 | Notifications | Per-type switches (Arrivals and leaving, Goal met, Weekly summary, Correction requests, Tracking problems), **Quiet hours** (time range, every day / weekdays / custom days, "still alert me for" tracking problems and correction decisions), Android channel sound/vibration, **Send test notification**. Saved to your account; each phone applies quiet hours in its own timezone. |
 | Startup animation / sound | Toggle the launch animation and sound. |
@@ -252,6 +256,7 @@ Live table of everyone (test accounts excluded): person (team under the name), s
 ### Person page `/admin/people/[id]`
 Month switcher, day-by-day table (office, In, Out, time, counts as, phone), badges for Pending review, Corrected, Edited by admin, and a grey "n ignored events" note when ingest stored untrusted events that day (reasons in the tooltip, never counted).
 - **Edit a day**: add, change or remove visits, change office, switch **Count this day** off (keeps visits but awards 0), **Reason** required. Applies immediately, no approval. The employee gets a Teams message.
+- **Delete a day**: from Edit day. A reason is required. Visits and phone check-ins for that day are removed. Change history keeps before and after.
 - **Add a visit**: for a day the phone missed. Applies immediately.
 - **Change history** for the day.
 - **Mark as Out**, and for test accounts **Set In** at a chosen office (debug).
@@ -285,7 +290,7 @@ Tabs: Active, Admins, Test accounts, Deactivated. Filters: search, role, home of
 Team list on the left (with member counts and No team), lead and members on the right. **New team**, **Rename**, **Delete team** (members move to No team), lead picker, **Add people**, **Remove**. Audited as `team.create`, `team.update`, `team.delete`.
 
 ### Offices `/admin/offices`
-Map and list. **New office**: search an address (OpenStreetMap Nominatim) or click the map, set name, radius (m) and counts as (points). Actions: edit, **Deactivate**, **Activate**, **Delete** (soft). **Suggestions to review**: approve (optionally rename and set points) or reject user suggestions. Office detail page `/admin/offices/[id]` with map.
+Map and list. **New office**: search an address (OpenStreetMap Nominatim) or click the map, set name, radius (m) and counts as (points). Actions: edit, **Deactivate**, **Activate**, **Delete** (soft). **Suggestions to review**: approve (optionally rename and set points) or reject user suggestions. A suggestion can also be merged into a listed office when the pin is already inside that office's radius. The existing office keeps its name, centre, and points. Radius can stay or be raised (up to 5000). The suggestion is closed. Office detail page `/admin/offices/[id]` with map.
 API-only today: bulk create from CSV (`name,latitude,longitude,radiusMeters,pointsPerVisitDay[,addressLabel]`).
 
 ### Reports `/admin/reports`
@@ -317,7 +322,7 @@ Monthly table per person: office, visits, points vs target, hours, HR exception 
 
 Saving pushes `rules_changed` to all phones and `app_update` to phones on an older version.
 
-**Import from Office Tracker** card: upload a CSV, **Check file** (dry run), then **Import visits**. Shows last daily sync status.
+**Import from Office Tracker** card: upload a CSV, **Check file** (dry run), then **Import visits**. Shows the last nightly sync date and how many days it added.
 
 ## C3. Admin on the phone
 Under **You → Admin**: **View as another user** (search; test accounts full, real users read only; other admins not listed) and **Admin console** (opens the website). All other admin work is on the website.
@@ -386,7 +391,7 @@ On the phone: You → **My team** shows "n of m below target this month" and ope
 |---|---|
 | `app/page.tsx` | Redirect: admin → `/admin/roster`, user → `/month`, signed out → `/login` |
 | `app/login/` | Teams code and password sign in |
-| `app/download/` | APK download page (reads version/URL from policy) |
+| `app/download/` | APK download page. Main button is `/downloads/office-presence.apk`, labelled with the newest entry in `RELEASES` (Rules version name and APK URL apply only when an external APK URL is set). Lists the last five releases; a row gets a download button only when `public/downloads/<fileName>` exists, otherwise "This APK is not hosted." |
 | `app/month/`, `app/me/MeClient.tsx` | My month (`/me` redirects to `/month`) |
 | `app/year/` | My year |
 | `app/colleagues/`, `app/peers/PeersClient.tsx` | Colleagues (`/peers` redirects) |
@@ -539,7 +544,7 @@ The lock is checked before any bcrypt work. Success clears the email failure key
 | GET, POST | `/api/admin/corrections` | List; approve, reject, revert |
 | GET, PATCH | `/api/admin/policy` | Rules |
 | GET, POST, PATCH, DELETE | `/api/admin/offices` | Offices (single or bulk CSV) |
-| POST | `/api/admin/offices/pending` | Approve or reject suggestion |
+| POST | `/api/admin/offices/pending` | Approve, reject, or merge a suggestion into a listed office. Merge needs the pin inside the target's current radius. Radius may stay or rise up to 5000. Audit `office.merge` |
 | GET | `/api/geo/search`, `/api/geo/reverse` | Nominatim proxy |
 | GET, POST, DELETE | `/api/admin/users` | List, create, seed dummies, set presence, legacy delete |
 | GET, PATCH, DELETE | `/api/admin/users/[id]` | Detail, edit, delete |
@@ -549,6 +554,7 @@ The lock is checked before any bcrypt work. Success clears the email failure key
 | POST | `/api/admin/view-as`, `/view-as/end`; GET `/view-as/status` | View as |
 | GET | `/api/admin/people/[userId]/history` | Day change history |
 | PUT | `/api/admin/people/[userId]/days/[date]` | Replace a day |
+| DELETE | `/api/admin/people/[userId]/days/[date]` | Delete one local day. Body `{ reason, notify }` |
 | POST | `/api/admin/people/[userId]/visits` | Add a visit |
 | POST, PATCH, DELETE | `/api/admin/visits` | Legacy visit edits |
 | GET | `/api/admin/reports` | Report data |
@@ -562,7 +568,8 @@ The lock is checked before any bcrypt work. Success clears the email failure key
 | `/api/cron/presence-ping` | Every ~60 min, Mon to Fri | FCM `presence_check` inside 09:00 to 19:00 policy time. The first call of that window also sends `app_update` to phones still on an older version (once that day). |
 | `/api/cron/app-update` | Optional, any day | Same daily `app_update` reminder. Use it to cover days the presence ping does not run. |
 | `/api/cron/correction-digest` | Hourly is fine; acts only at 09:00 IST once per day | Teams digest to admins |
-| `/api/cron/office-tracker-sync` | Daily | Pull Office Tracker CSV, import for people without an active phone |
+| `/api/cron/office-tracker-sync` | Nightly just after midnight IST (GitHub Actions `office-tracker-sync.yml`, cron `30 18 * * *` UTC) | Pull Office Tracker CSV and add days this app has no visit for. Anyone, including people with the phone app, gets missing days. Days with a visit and days an admin deleted (`Admin day delete:`) are skipped |
+| `/api/cron/presence-export` | Read by the Office Tracker worker in the same nightly run | JSON of office days (email, dayKey, firstIn, lastOut, hours) through yesterday, lookback `?days=` (default 45, max 120). Built from `computeUserMonth`. Leaves out test accounts, deactivated users and days that hold an `office-tracker-backfill:` visit. Read-only. Shape: `{ ok, generatedAt, days: [{ email, dayKey, firstIn, lastOut, hours }], failedUsers }` |
 | `/api/cron/retention` | Daily (header only, no `?secret=`) | Clear coordinates and Wi-Fi on events older than `rawLocationRetentionDays` (batches of 5000), delete OTP codes older than 24 hours, idle unlocked `AuthThrottle` rows, view-as sessions ended over 180 days ago. Audits `privacy.retention` |
 
 The cron schedule lives outside this repo (external caller). Record it here: _fill in_.
@@ -609,7 +616,7 @@ PostgreSQL. All ids are `cuid()` strings except `Policy` (integer 1). "Cascade" 
 | `UserNotificationPrefs` | notifyOfficeDetected (legacy), notifyOfficeEnter, notifyOfficeLeave, notifyGoalMet, notifyDailySummary, notifyCorrections, notifyTrackingProblems (all true), quietHoursStart, quietHoursEnd (null = off), quietHoursDays (`all`), quietHoursCustomDays (`1,2,3,4,5`), quietAlertTracking (true), quietAlertCorrections (false), notificationToneId, toneEnterId (`chime`), toneLeaveId (`soft`), toneGoalId (`pulse`), toneSummaryId, launchSoundEnabled (true), launchSoundId | Primary key userId |
 | `PresenceEvent` | userId, type, recordedAt, latitude, longitude, accuracyMeters, wifiSsid, wifiBssid, simulated (false), mockLocation (false), clientEventId, deviceTokenId, deviceName, officeLocationId, pointsAtMatch (office points when matched at ingest, null if unmatched), trusted (true), rejectReason, createdAt | Unique (userId, clientEventId) for de-duplication. Index (userId, recordedAt). Office and device set null on delete |
 | `Visit` | userId, startAt, endAt (nullable), source (`auto`), reason, editedBy, officeLocationId (no foreign key), pointsAwarded (0), correctionId | Index (userId, startAt), correctionId. Rebuilt on recompute |
-| `VisitExclusion` | userId, startAt, endAt, reason | Index (userId, startAt). Reason prefix `Correction <id>:` or `Admin day edit:` is parsed by code |
+| `VisitExclusion` | userId, startAt, endAt, reason | Index (userId, startAt). Reason prefix `Correction <id>:`, `Admin day edit:`, or `Admin day delete:` is parsed by code |
 | `VisitCorrectionRequest` | userId, dayKey (`YYYY-MM-DD`), issue, proposedStart, proposedEnd, officeLocationId, reason, recorded, requested, applied (JSON), status (`pending`), autoApproved, pendingReason, reviewedById, reviewedAt, reviewNote | Indexes (status, createdAt), (userId, dayKey). No database rule against two pending requests on one day |
 | `CurrentStatus` | inOffice, sinceAt, hoursToday, pointsToday, monthPoints, monthVisitDays, monthDays, officeLocationId, officeName, lastDeviceName, lastEvidenceAt | Primary key userId. Cache only; safe to rebuild |
 | `PendingAlert` | userId, type, dayKey, payload, sentAt | Unique (userId, type, dayKey) so each alert sends once per day or month |
@@ -620,7 +627,7 @@ PostgreSQL. All ids are `cuid()` strings except `Policy` (integer 1). "Cascade" 
 | `Team` | name (unique), leadUserId, createdAt | Lead set null when the user is deleted. Members are `User.teamId` (set null when the team is deleted). Index on leadUserId |
 | `AuditLog` | actorId, action, targetType, targetId, beforeJson, afterJson, reason, createdAt | Index on createdAt only |
 
-Audit actions written: `correction.request|approve|reject|revert`, `device.revoke`, `office.create|bulk_create|delete|suggest|approve|reject`, `person.day.edit`, `policy.update`, `presence.reset`, `presence.admin_set_in|admin_clear_in`, `user.deactivate|reactivate|delete`, `view_as.start|end`, `visit.create|update|delete`, `developer.on|off`, `privacy.share_on|share_off|consent|withdraw|retention`, `import.office_tracker`, `import.office_tracker_sync`, `exception.grant|revoke`, `holiday.create|import|delete`, `leave.set|clear|self_set|self_clear`, `user.exceptions_on|exceptions_off`, `user.manager_set|team_set`, `team.create|update|delete|import`, `correction.manager_approve|manager_reject`.
+Audit actions written: `correction.request|approve|reject|revert`, `device.revoke`, `office.create|bulk_create|delete|suggest|approve|reject|merge`, `person.day.edit`, `person.day.delete`, `policy.update`, `presence.reset`, `presence.admin_set_in|admin_clear_in`, `user.deactivate|reactivate|delete`, `view_as.start|end`, `visit.create|update|delete`, `developer.on|off`, `privacy.share_on|share_off|consent|withdraw|retention`, `import.office_tracker`, `import.office_tracker_sync`, `exception.grant|revoke`, `holiday.create|import|delete`, `leave.set|clear|self_set|self_clear`, `user.exceptions_on|exceptions_off`, `user.manager_set|team_set`, `team.create|update|delete|import`, `correction.manager_approve|manager_reject`.
 
 ## D8. Sync protocol
 
@@ -639,7 +646,8 @@ Audit actions written: `correction.request|approve|reject|revert`, `device.revok
 | `FIREBASE_SERVICE_ACCOUNT_JSON` | Push |
 | `CRON_SECRET` | Cron routes |
 | `ALLOW_REAL_USER_RESET` | Set to `1` to allow resetting a real (non-test) account. Leave unset in production |
-| `OFFICE_TRACKER_SYNC_URL`, `OFFICE_TRACKER_SYNC_SECRET` | Daily Office Tracker pull |
+| `OFFICE_TRACKER_SYNC_URL`, `OFFICE_TRACKER_SYNC_SECRET` | Nightly Office Tracker pull. The secret must equal the Tracker's `PRESENCE_SYNC_SECRET` |
+| GitHub repo secrets `CRON_SECRET`, `PRESENCE_SYNC_SECRET` | The nightly workflow. `CRON_SECRET` calls this app. `PRESENCE_SYNC_SECRET` (same value as the Tracker's `PRESENCE_SYNC_SECRET`) calls the Tracker `/api/cron/presence-import`. Not an app env var |
 | `ALLOW_FRAME_PREVIEWS` | Enable design previews in production |
 
 ## D10. Local testing aids
@@ -676,7 +684,7 @@ Audit actions written: `correction.request|approve|reject|revert`, `device.revok
 | Setting | Value |
 |---|---|
 | applicationId / namespace | `com.pwc.officepresence` |
-| versionCode / versionName | 15 / 2.0.7. Bump both for every release, then set the same values in Rules |
+| versionCode / versionName | 18 / 2.1.2. Bump both for every release, then set the same values in Rules |
 | SDK | min 26 (Android 8), target and compile 34 |
 | API base URL | `BuildConfig.API_BASE_URL`. Release: production URL. Debug: Gradle property `STAGING_API_BASE_URL` (`gradle.properties`, `local.properties` or `-P`). A debug build without it fails on purpose |
 | Debug package | `applicationIdSuffix ".staging"`, `versionNameSuffix "-staging"`, so debug installs as `com.pwc.officepresence.staging` beside production |
@@ -701,7 +709,7 @@ Android: register `com.pwc.officepresence.staging` in Firebase and put the new c
 **Release checklist**
 
 1. Web: merge, Vercel builds and migrates automatically. Check `/api/health`.
-2. Android: bump versionCode and versionName, `./gradlew assembleRelease`, upload the APK.
+2. Android: bump versionCode and versionName, add `docs/releases/<versionName>.md`, `./gradlew assembleRelease`. Copy the current `web/public/downloads/office-presence.apk` to `office-presence-<previous>.apk`, copy the new APK over `office-presence.apk`, and add the release at the top of `RELEASES` in `app/download/page.tsx` (keep five).
 3. Rules page: set Android version code, name and APK URL, save. Phones on older codes get the update push.
 4. Update this document and the Change log.
 
@@ -836,5 +844,13 @@ Keep the existing style: short plain sentences, tables for reference, no em dash
 | 17 Nov 2026 | 1.12 | Prompt 9: leave, holidays and HR exceptions (admin). Migration `20261117060000_leave_holidays_exceptions` adds `Holiday`, `LeaveDay`, `PresenceException`, `PresenceExceptionDay`, `User.canGrantExceptions`, Policy `allowSelfLeave`, `allowExceptionsInClosedMonths`. Exceptions apply immediately, store the office points per day at grant, take the max with visit points, and are revoked, never deleted. New `/admin/exceptions` (also for HR users with `canGrantExceptions`), `/admin/holidays`, person page Add exception, Mark leave and day badges, Users drawer switch, Rules rows, report and CSV columns. Target stays 8 points. Month lock now uses the policy timezone (P1-4 fixed). Android `VisitCalculator.mergeExceptionDays`. Files: `schema.prisma`, `lib/exceptions.ts`, `lib/exception-days.ts`, `lib/leave.ts`, `lib/holidays.ts`, `lib/month-records.ts`, `visit-calculator.ts`, `presence.ts`, `year-stats.ts`, `corrections-rules.ts`, `actor.ts`, `policy.ts`, `roster.ts`, `api/admin/exceptions/*`, `api/admin/holidays`, `api/admin/people/[userId]/leave/[date]`, `api/admin/status`, `api/admin/export`, `api/admin/users/[id]`, `app/admin/exceptions`, `app/admin/holidays`, `PersonVisitsClient.tsx`, `UsersClient.tsx`, `SettingsClient.tsx`, `AdminReportsClient.tsx`, `AppShell.tsx`, `MobileBottomNav.tsx`, `VisitCalculator.kt`, `tests/exceptions.test.ts`, `VisitCalculatorTest.kt`. | Cursor |
 | 17 Nov 2026 | 1.13 | Prompt 10: leave, holidays and exceptions for employees. `/api/me/leave/[date]` (self leave rules, audits `leave.self_set|self_clear`). Sync and `/api/me/reports` add `holidays`, `leaveDays`, `exceptionDays`, `exceptionsAdded`. My month and phone Month show markers, a legend, "Includes n HR exception days", read-only exception day detail and Mark as leave. Today shows a holiday or leave card. Phone posts "HR exception added" once per grant (seen ids, quiet hours, opens the day). Old server responses without the new fields still work. No migration. P2-2 fixed. Files: `lib/employee-records.ts`, `lib/leave.ts`, `api/me/leave/[date]`, `api/me/sync`, `api/me/reports`, `app/me/MeClient.tsx`, `globals.css`, `MonthLeave.kt`, `MonthScreen.kt`, `TodayScreen.kt`, `OpFormat.kt`, `ExceptionNotices.kt`, `Notifier.kt`, `PresenceRepository.kt`, `ApiClient.kt`, `AppPrefs.kt`, `tests/self-leave.test.ts`, `tests/employee-records.test.ts`, `ExceptionNoticesTest.kt`, `MonthRecordsTest.kt`. | Cursor |
 | 17 Nov 2026 | 1.14 | Prompt 11: Android 2.1.0 (versionCode 16), notes in `docs/releases/2.1.0.md`, download page label 2.1.0. Release notes: (1) Mark a weekday as leave from your month. (2) HR exception days show in your month and you get a notice when one is added. (3) Holidays show on Today and in your month. (4) Fake GPS and stale signals are flagged, not counted. (5) Clearer tracking, privacy and sign in messages. Build guard for `STAGING_API_BASE_URL` now ignores release tasks such as `stripReleaseDebugSymbols`. No migration. | Cursor |
+| 18 Nov 2026 | 1.17 | `/download` shows the release it serves: version 2.1.0 (versionCode 16), release date, previous stable 2.0.7 and the main changes. The hosted APK label no longer reads the Rules "Android version name" (that field still applies to an external APK URL only). Files: `web/src/app/download/page.tsx`. | Cursor |
 | 17 Nov 2026 | 1.15 | Prompt 12: teams and manager view. Migration `20261117070000_teams_managers` adds `Team`, `User.managerId` and `teamId` (set null, indexed) and Policy `managersDecideCorrections` (false). New `lib/team-scope.ts` (direct reports plus teams led, not the whole tree), `lib/team-view.ts` (allow-listed payloads: no coordinates, hours, device names, Wi-Fi or HR reasons), `lib/team-import.ts`. Admin: `/admin/teams`, Users drawer Team and Manager (loop blocked), Import managers and teams (dry run), Roster and Reports team and manager filters, Rules switch. Managers: `/team`, `/team/[userId]` (read only), `/team/corrections` (Approve, Not approved with note; never own), `/api/team/*`. Sync adds `user.isManager` and `team`; phone You → My team. Privacy notice "Who can see it" updated (raise the notice version after rollout). C5 added. P2-3 fixed. Tests: `tests/team.test.ts`, `MyTeamCopyTest.kt`. | Cursor |
 | 18 Nov 2026 | 1.16 | App update reminder. Phones on an older version get `app_update` once each weekday (presence ping, and `/api/cron/app-update` for other days). Migration `20261118000000_app_update_reminder` adds `DeviceToken.updateRemindedOn`. Opening the app asks to open the download page, and the phone also reminds once a day if the push did not. Files: `lib/app-update.ts`, `lib/firebase-admin.ts`, `api/cron/presence-ping`, `api/cron/app-update`, `schema.prisma`, `AppUpdateCheck.kt`, `AppUpdateWorker.kt`, `ShellActivity.kt`, `Notifier.kt`, `OfficeFirebaseMessagingService.kt`, `PresenceRepository.kt`, `AppPrefs.kt`, `SettingsClient.tsx`. | Cursor |
+| 18 Nov 2026 | 1.18 | Android 2.1.1 (versionCode 17), notes in `docs/releases/2.1.1.md`. Visit close rule: a late `check_out` past the continue window ends at the last inside sample; a sample with coordinates outside every fence is not inside because of `officeLocationId`; the phone writes a midnight `check_out` only after a fresh inside sample. Points stay one per office per day. Today styles: eight In/Out styles chosen in You, stored in `todayStyle`, default `building_badge`; Today lists one row per office stay. `/download` lists the last five releases (2.1.1 to 2.0.4), main button labelled from the newest release, download buttons only for APK files on disk (`office-presence.apk` is 2.1.1, `office-presence-2.1.0.apk` added). Rules still needs version code 17 and name 2.1.1 before phones are prompted. No migration. Files: `web/src/lib/visit-calculator.ts`, `web/tests/visit-calculator.test.ts`, `VisitCalculator.kt`, `MidnightBoundary.kt`, `PresenceService.kt`, `AppPrefs.kt`, `VisitCalculatorTest.kt`, `TodayStyle.kt`, `TodayStyleHero.kt`, `TodayStylePicker.kt`, `OfficeStays.kt`, `TodayStyleTest.kt`, `TodayScreen.kt`, `YouScreen.kt`, `web/src/app/download/page.tsx`, `web/src/app/globals.css`, `web/public/downloads/*`, `android/app/build.gradle.kts`, `docs/releases/2.1.1.md`. | Cursor |
+| 18 Nov 2026 | 1.19 | Removed the accidental `/drawer-preview` design page and `web/scripts/drawer-preview-check.mjs`. Deleted unused `web/public/downloads/office-presence-2.1.0.apk`. Hosted download stays `office-presence.apk`, labelled 2.1.1. The 2.1.0 history row stays and shows "This APK is not hosted." No migration. Files: `web/src/app/drawer-preview/page.tsx`, `web/scripts/drawer-preview-check.mjs`, `web/public/downloads/office-presence-2.1.0.apk`. | Cursor |
+| 18 Nov 2026 | 1.20 | Android 2.1.2 (versionCode 18). The download APK includes the Month day drawer: touch and hold a stay, or tap the three dots, for Change times, Change office, Split visit, and Remove this visit. A stay that starts at 12:00 am can be retimed or removed. `/download` lists the last five releases, 2.1.2 first (`office-presence.apk`) and 2.1.1 next (`office-presence-2.1.1.apk`). Same signing key as 2.1.1. Not deployed. No migration. Files: `android/app/build.gradle.kts`, `docs/releases/2.1.2.md`, `web/src/app/download/page.tsx`, `web/public/downloads/office-presence.apk`, `web/public/downloads/office-presence-2.1.1.apk`. | Cursor |
+| 18 Nov 2026 | 1.21 | 2.1.2 published to Vercel production. Auto-publish added: web changes deploy with `vercel --prod --yes` without asking, and phone fixes ship a new signed APK through `/download`. Files: `.cursor/rules/40-auto-publish.mdc`, `.cursor/skills/auto-publish/SKILL.md`. | Cursor |
+| 18 Nov 2026 | 1.22 | Delete day on the person page. Admins remove one local day (visits and phone check-ins) with a required reason. History action `person.day.delete` stores before and after. Ingest skips events inside an `Admin day delete:` window and does not store them. Files: `web/src/lib/admin-day-edits.ts`, `web/src/app/api/admin/people/[userId]/days/[date]/route.ts`, `web/src/lib/ingest-deleted-day.ts`, `web/src/app/api/ingest/route.ts`, `web/src/app/admin/people/[id]/PersonVisitsClient.tsx`, `web/tests/visit-calculator.test.ts`, `web/tests/ingest-deleted-day.test.ts`, `web/tests/ingest-trust.test.ts`, `web/tests/privacy-consent.test.ts`. | Cursor |
+| 19 Nov 2026 | 1.23 | Suggestions can be merged into a listed office when the pin is already inside that office's radius. The existing office keeps its name, centre, and points. Radius can stay or be raised (up to 5000). The suggestion is closed. Audit action `office.merge`. Phone layout under 719 px for Offices (map first, search and note in normal flow), Rules (stacked rows), and admin tables (card labels, wrapping actions, full-width filters). No migration. Files: `web/src/lib/office-containment.ts`, `web/tests/office-containment.test.ts`, `web/src/app/api/admin/offices/pending/route.ts`, `web/src/app/admin/offices/OfficesClient.tsx`, `web/src/app/globals.css`, `web/src/app/admin/settings/SettingsClient.tsx`, `web/src/app/admin/users/UsersClient.tsx`, `web/src/app/admin/corrections/CorrectionsClient.tsx`, `web/src/app/admin/holidays/HolidaysClient.tsx`, `web/src/app/admin/exceptions/ExceptionsClient.tsx`, `web/src/app/admin/reports/AdminReportsClient.tsx`, `web/src/app/admin/teams/TeamsClient.tsx`, `web/src/app/admin/AdminClient.tsx`. | Cursor |
+| 27 Nov 2026 | 1.24 | Nightly two-way sync, Office Presence side. The Office Tracker pull no longer skips people who have the phone app; it still adds only days with no visit and now also skips days an admin deleted (`Admin day delete:`). Settings card reports days added. New `/api/cron/presence-export` (CRON_SECRET) lists office days through yesterday for the Tracker, leaving out test accounts, deactivated users and `office-tracker-backfill:` days. Workflow `office-tracker-sync.yml` runs at 00:00 IST (`30 18 * * *` UTC) and a second step calls the Tracker `/api/cron/presence-import` with repo secret `PRESENCE_SYNC_SECRET`. Not deployed. No migration. Files: `.github/workflows/office-tracker-sync.yml`, `web/src/app/api/cron/office-tracker-sync/route.ts`, `web/src/app/api/cron/presence-export/route.ts`, `web/src/lib/presence-export.ts`, `web/src/lib/office-tracker-import.ts`, `web/src/lib/office-tracker-import-apply.ts`, `web/src/lib/office-tracker-sync-status.ts`, `web/src/app/admin/settings/page.tsx`, `web/src/app/admin/settings/ImportCard.tsx`, `web/.env.example`, `web/tests/office-tracker-sync.test.ts`, `web/tests/office-tracker-import.test.ts`, `web/tests/presence-export.test.ts`, `web/tests/presence-export-route.test.ts`. | Cursor |

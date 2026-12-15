@@ -26,6 +26,9 @@ type Policy = {
   allowSelfLeave?: boolean;
   allowExceptionsInClosedMonths?: boolean;
   managersDecideCorrections?: boolean;
+  minVisitMinutes?: number;
+  mergeWindowMinutes?: number;
+  adminSelfMode?: "auto" | "another_admin";
 };
 
 const TIMEZONES = [
@@ -79,6 +82,9 @@ export default function SettingsClient({
         allowSelfLeave: data.policy.allowSelfLeave !== false,
         allowExceptionsInClosedMonths: data.policy.allowExceptionsInClosedMonths !== false,
         managersDecideCorrections: data.policy.managersDecideCorrections === true,
+        minVisitMinutes: data.policy.minVisitMinutes ?? 5,
+        mergeWindowMinutes: data.policy.mergeWindowMinutes ?? 15,
+        adminSelfMode: data.policy.adminSelfMode === "another_admin" ? "another_admin" : "auto",
       });
       setMessage("Rules saved");
       setMessageKind("ok");
@@ -102,7 +108,7 @@ export default function SettingsClient({
         </button>
       </div>
 
-      <div className="card" style={{ maxWidth: 820, padding: "8px 28px" }}>
+      <div className="card op-rules-card">
         <div className="op-kv">
           <div className="k">
             <b>Monthly target</b>
@@ -381,6 +387,36 @@ export default function SettingsClient({
           </div>
 
           <div className="k">
+            <b>Admins&apos; own corrections</b>
+            <small>
+              Auto approve them like everyone else, or send them to another admin. With only one admin, they are always
+              auto approved.
+            </small>
+          </div>
+          <div className="v">
+            <div className="op-seg" role="group" aria-label="Admins' own corrections">
+              <button
+                type="button"
+                className={policy.adminSelfMode !== "another_admin" ? "on" : ""}
+                aria-pressed={policy.adminSelfMode !== "another_admin"}
+                disabled={busy}
+                onClick={() => setPolicy({ ...policy, adminSelfMode: "auto" })}
+              >
+                Auto approve
+              </button>
+              <button
+                type="button"
+                className={policy.adminSelfMode === "another_admin" ? "on" : ""}
+                aria-pressed={policy.adminSelfMode === "another_admin"}
+                disabled={busy}
+                onClick={() => setPolicy({ ...policy, adminSelfMode: "another_admin" })}
+              >
+                Another admin
+              </button>
+            </div>
+          </div>
+
+          <div className="k">
             <b>Who decides corrections</b>
             <small>Every decision is logged</small>
           </div>
@@ -448,6 +484,50 @@ export default function SettingsClient({
               disabled={busy}
               aria-label="APK URL"
             />
+          </div>
+        </div>
+      </div>
+
+      <div className="card op-rules-card" style={{ marginTop: 16 }}>
+        <div style={{ padding: "18px 0 0" }}>
+          <b>Visit clean-up</b>
+          <p className="op-sub" style={{ margin: "2px 0 0" }}>
+            Applied on the phone before upload and again on the server.
+          </p>
+        </div>
+        <div className="op-kv">
+          <div className="k">
+            <b>Minimum visit length</b>
+            <small>Shorter visits are merged or left out</small>
+          </div>
+          <div className="v">
+            <input
+              type="number"
+              min={1}
+              max={30}
+              value={policy.minVisitMinutes ?? 5}
+              onChange={(e) => setPolicy({ ...policy, minVisitMinutes: Number(e.target.value) })}
+              disabled={busy}
+              aria-label="Minimum visit length minutes"
+            />
+            <span>min</span>
+          </div>
+
+          <div className="k">
+            <b>Merge short visits within</b>
+            <small>Joins a visit at the same office that starts or ends this close</small>
+          </div>
+          <div className="v">
+            <input
+              type="number"
+              min={0}
+              max={120}
+              value={policy.mergeWindowMinutes ?? 15}
+              onChange={(e) => setPolicy({ ...policy, mergeWindowMinutes: Number(e.target.value) })}
+              disabled={busy}
+              aria-label="Merge window minutes"
+            />
+            <span>min</span>
           </div>
         </div>
       </div>

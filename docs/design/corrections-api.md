@@ -82,6 +82,7 @@ View as
 # Admin direct edits
 
 - `PUT /api/admin/people/:userId/days/:date` body `{ visits: [{ id?, office_id, in_at, out_at }], counted: boolean, reason, notify }`. Replaces the day's visits in one transaction, recalculates days, closes any pending correction for that day as `resolved_by_admin`. 403 if `userId` is the caller.
+- `DELETE /api/admin/people/:userId/days/:date` body `{ reason, notify }`. Removes that local day's visits and phone check-ins. Reason is required. History stores before and after. 403 if `userId` is the caller.
 - `POST /api/admin/people/:userId/visits` for a day with no visits (same body shape, single visit).
 - `GET /api/admin/people/:userId/history?month=` returns `[{ actor, at, day, action, before, after, reason }]`. Append only.
 - `PATCH /api/admin/users/:id` accepts profile fields, email, role, home_office_id, is_test, sharing. Email change revokes all device sessions.

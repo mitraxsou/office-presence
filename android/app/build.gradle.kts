@@ -33,8 +33,8 @@ android {
         applicationId = "com.pwc.officepresence"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "2.1.0"
+        versionCode = 18
+        versionName = "2.1.2"
         buildConfigField("String", "API_BASE_URL", "\"$productionApiBaseUrl\"")
     }
 

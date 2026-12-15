@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { officeLabelForRequestedVisit } from "@/lib/correction-request";
 
-type StatusTab = "pending" | "approved" | "auto_approved" | "reverted" | "rejected" | "all";
+type StatusTab = "pending" | "approved" | "auto_approved" | "reverted" | "rejected" | "own" | "all";
 
 type RequestRow = {
   id: string;
@@ -19,6 +19,8 @@ type RequestRow = {
   requested: unknown;
   createdAt: string;
   userId: string;
+  /** An admin's own correction, set when it was created. */
+  own?: boolean;
   effect?: { days_before: number; days_after: number };
   phoneSync?: { device: string; lastBeforeIn: string | null; firstAfterOut: string | null }[];
   user: { id: string; email: string; name: string | null };
@@ -323,6 +325,7 @@ export default function CorrectionsClient({ adminUserId }: { adminUserId: string
               ["auto_approved", "Auto approved"],
               ["pending", "Need approval"],
               ["reverted", "Reverted"],
+              ["own", "Own"],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -406,21 +409,29 @@ export default function CorrectionsClient({ adminUserId }: { adminUserId: string
                   const req = requestedText(r.requested, r.officeName, officesById);
                   return (
                     <tr key={r.id} className={selected?.id === r.id ? "hl" : undefined}>
-                      <td className="person-name">{r.user.name || r.user.email}</td>
-                      <td>{fmtDay(r.dayKey)}</td>
-                      <td>
+                      <td className="person-name" data-label="Person">
+                        {r.user.name || r.user.email}
+                        {r.own ? (
+                          <>
+                            {" "}
+                            <span className="op-tag">Own</span>
+                          </>
+                        ) : null}
+                      </td>
+                      <td data-label="Day">{fmtDay(r.dayKey)}</td>
+                      <td data-label="Issue">
                         {issueLabel(r.issue)}
                         {r.status === "pending" && r.pendingReason ? (
                           <div className="person-email">{r.pendingReason}</div>
                         ) : null}
                       </td>
-                      <td>
+                      <td data-label="Change">
                         <div className="person-email">Recorded: {recordedText(r.recorded)}</div>
                         <div style={{ fontSize: 13.5 }}>Requested: {req.lines.join(", ")}</div>
                       </td>
-                      <td className="person-name">{effectLabel(r.effect)}</td>
-                      <td className="muted">{fmtSent(r.createdAt)}</td>
-                      <td className="r">
+                      <td className="person-name" data-label="Effect">{effectLabel(r.effect)}</td>
+                      <td className="muted" data-label="Sent">{fmtSent(r.createdAt)}</td>
+                      <td className="r" data-label="">
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => openReview(r)}>
                           {r.status === "auto_approved" ? "View" : "Review"}
                         </button>
@@ -449,7 +460,15 @@ export default function CorrectionsClient({ adminUserId }: { adminUserId: string
                 {initials(selected.user.name, selected.user.email)}
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ font: "var(--op-text-heading)" }}>{selected.user.name || selected.user.email}</div>
+                <div style={{ font: "var(--op-text-heading)" }}>
+                  {selected.user.name || selected.user.email}
+                  {selected.own ? (
+                    <>
+                      {" "}
+                      <span className="op-tag">Own</span>
+                    </>
+                  ) : null}
+                </div>
                 <div className="op-meta-row">
                   {[selected.officeName, `sent ${fmtSent(selected.createdAt).toLowerCase()}`].filter(Boolean).join(", ")}
                 </div>

@@ -49,7 +49,7 @@ export async function POST(request: Request) {
   if (!rows.length) return NextResponse.json({ ok: true, sent: 0 });
   const lines = rows.map((r) => {
     const who = r.user.name || r.user.email;
-    return `${who} ${r.dayKey}: ${r.reason}`;
+    return `${who}${r.ownByAdmin ? " (own)" : ""} ${r.dayKey}: ${r.reason}`;
   });
   const message = `Auto approved corrections since yesterday:\n${lines.join("\n")}`;
   const admins = await prisma.user.findMany({

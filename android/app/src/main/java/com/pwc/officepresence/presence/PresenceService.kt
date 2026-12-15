@@ -11,7 +11,6 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.net.wifi.WifiManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
@@ -33,28 +32,19 @@ class PresenceService : Service() {
     private val prefs by lazy { AppPrefs(this) }
     private val log by lazy { EventLog(this) }
     private val fused by lazy { LocationServices.getFusedLocationProviderClient(this) }
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var callback: LocationCallback? = null
-    private var scheduledBoundaryAtMs: Long = 0L
-    private val midnightRunnable = Runnable {
-        val boundary = scheduledBoundaryAtMs
-        if (boundary > 0L) splitAtMidnight(boundary)
-        scheduleMidnightBoundary()
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundNotification()
         startSampling()
-        scheduleMidnightBoundary()
         return START_STICKY
     }
 
     override fun onDestroy() {
         callback?.let { fused.removeLocationUpdates(it) }
         callback = null
-        mainHandler.removeCallbacks(midnightRunnable)
         super.onDestroy()
     }
 
@@ -112,9 +102,17 @@ class PresenceService : Service() {
             nm.notify(NOTIF_ID, buildNotification("Looking for the office"))
             return
         }
+        if (office != null) {
+            prefs.lastInsideFixAtMs = System.currentTimeMillis()
+            ExitDebounce.cancel(this)
+        }
         prefs.lastReliableSampleAtMs = System.currentTimeMillis()
+        // Outside sample clears the office. A later coarse exit must not keep it.
+        prefs.lastReliableSampleOfficeId = office?.id.orEmpty()
+        val exitWaiting = office == null && prefs.pendingExitAtMs > 0L
         // Outside all fences while server/local cache still In with unknown office: force check_out.
-        if (office == null && prefs.cachedInOffice && prefs.cachedOfficeName.isBlank()) {
+        // A pending geofence exit waits for the 2 minute check instead.
+        if (!exitWaiting && office == null && prefs.cachedInOffice && prefs.cachedOfficeName.isBlank()) {
             val leaveId = prefs.lastSampleOfficeId
             val leaveName = prefs.offices().firstOrNull { it.id == leaveId }?.displayName
                 ?: prefs.lastOfficeName.ifBlank { "office" }
@@ -140,64 +138,18 @@ class PresenceService : Service() {
                 } catch (_: Exception) {
                 }
             }
-        } else {
+        } else if (!exitWaiting) {
             maybeAlertOnSampleTransition(office)
         }
         val nm = getSystemService(NotificationManager::class.java)
         val officeName = prefs.offices().firstOrNull { it.id == office?.id }?.displayName
-        val text = if (weak) "Looking for the office"
-        else if (office != null) "You are In at ${officeName ?: "the office"}"
-        else "You are Out"
+        val pendingName = prefs.offices().firstOrNull { it.id == prefs.pendingExitOfficeId }?.displayName
+        val text = when {
+            office != null -> "You are In at ${officeName ?: "the office"}"
+            exitWaiting -> "You are In at ${pendingName ?: "the office"}"
+            else -> "You are Out"
+        }
         nm.notify(NOTIF_ID, buildNotification(text))
-    }
-
-    private fun scheduleMidnightBoundary() {
-        mainHandler.removeCallbacks(midnightRunnable)
-        val now = System.currentTimeMillis()
-        val timezone = prefs.timezone
-        val todayStart = MidnightBoundary.currentDayStartMs(now, timezone)
-        val todayKey = MidnightBoundary.dayKey(todayStart, timezone)
-        if (prefs.lastMidnightSplitDay != todayKey &&
-            prefs.lastReliableSampleAtMs < todayStart &&
-            MidnightBoundary.sampleSupportsBoundary(
-                prefs.lastReliableSampleAtMs,
-                todayStart,
-                prefs.gapMinutes,
-                prefs.sampleIntervalMinutes,
-            )
-        ) {
-            splitAtMidnight(todayStart)
-        }
-        scheduledBoundaryAtMs = MidnightBoundary.nextDayStartMs(now, timezone)
-        val delay = (scheduledBoundaryAtMs - now).coerceAtLeast(1_000L)
-        mainHandler.postDelayed(midnightRunnable, delay)
-    }
-
-    private fun splitAtMidnight(boundaryAtMs: Long) {
-        val timezone = prefs.timezone
-        val dayKey = MidnightBoundary.dayKey(boundaryAtMs, timezone)
-        if (prefs.lastMidnightSplitDay == dayKey) return
-        val officeId = prefs.lastSampleOfficeId.takeIf { it.isNotBlank() } ?: return
-        if (!MidnightBoundary.sampleSupportsBoundary(
-                prefs.lastReliableSampleAtMs,
-                boundaryAtMs,
-                prefs.gapMinutes,
-                prefs.sampleIntervalMinutes,
-            )
-        ) {
-            return
-        }
-        val at = Instant.ofEpochMilli(boundaryAtMs).toString()
-        // Bookkeeping only: do not send leave/arrival notifications for this local-day split.
-        log.add(type = "check_out", recordedAtIso = at, officeId = officeId)
-        log.add(type = "check_in", recordedAtIso = at, officeId = officeId)
-        prefs.lastMidnightSplitDay = dayKey
-        thread {
-            try {
-                PresenceRepository(this).uploadAndSync()
-            } catch (_: Exception) {
-            }
-        }
     }
 
     /** When OEM geofence never fires, sample enter/leave still posts a heads-up (debounced). */

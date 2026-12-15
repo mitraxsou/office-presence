@@ -263,17 +263,17 @@ export default function ExceptionsClient({
             <tbody>
               {visible.map((r) => (
                 <tr key={r.id}>
-                  <td>
+                  <td data-label="Person">
                     <div className="person-name">{r.personName}</div>
                     <div className="person-email">{r.personEmail}</div>
                   </td>
-                  <td>{rangeLabel(r.kind, r.startDay, r.endDay)}</td>
-                  <td className="r tab">{r.days}</td>
-                  <td>
+                  <td data-label="Dates">{rangeLabel(r.kind, r.startDay, r.endDay)}</td>
+                  <td className="r tab" data-label="Working days">{r.days}</td>
+                  <td data-label="Home office">
                     {r.officeName}, {r.pointsPerDay}
                   </td>
-                  <td className="r tab">{r.revokedAt ? <span className="op-ink2">0</span> : r.totalPoints}</td>
-                  <td>
+                  <td className="r tab" data-label="Points">{r.revokedAt ? <span className="op-ink2">0</span> : r.totalPoints}</td>
+                  <td data-label="Reason">
                     {r.revokedAt ? (
                       <>
                         <span className="op-badge out" title={r.revokeReason ?? undefined}>
@@ -283,8 +283,8 @@ export default function ExceptionsClient({
                     ) : null}
                     {r.reason} {r.reference ? <span className="op-ink2">{r.reference}</span> : null}
                   </td>
-                  <td>{r.grantedBy ?? "-"}</td>
-                  <td className="r">
+                  <td data-label="Granted by">{r.grantedBy ?? "-"}</td>
+                  <td className="r" data-label="">
                     {!r.revokedAt && r.userId !== selfId ? (
                       <button type="button" className="btn btn-ghost" style={{ fontSize: 13 }} onClick={() => setRevoking(r)}>
                         Revoke

@@ -10,7 +10,7 @@ import { monthKeyInTz } from "@/lib/presence";
 import { invalidatePendingCorrectionsCount } from "@/lib/pending-corrections-cache";
 import type { CorrectionStatus, Prisma } from "@prisma/client";
 
-const STATUS_TABS = ["pending", "approved", "auto_approved", "reverted", "rejected", "cancelled", "all"] as const;
+const STATUS_TABS = ["pending", "approved", "auto_approved", "reverted", "rejected", "cancelled", "own", "all"] as const;
 type StatusTab = (typeof STATUS_TABS)[number];
 
 function requestedBounds(r: {
@@ -69,7 +69,10 @@ export async function GET(request: Request) {
   const monthPrefix = `${monthKey}-`;
 
   const where: Prisma.VisitCorrectionRequestWhereInput = {};
-  if (statusTab !== "all") {
+  if (statusTab === "own") {
+    // Every status. An admin's own corrections, set at creation.
+    where.ownByAdmin = true;
+  } else if (statusTab !== "all") {
     where.status = statusTab as CorrectionStatus;
   }
   if (office) {
@@ -90,7 +93,7 @@ export async function GET(request: Request) {
     };
   }
 
-  const [requests, total, offices, pendingCount, approvedCount, autoCount, revertedCount, rejectedCount, oldestPending, activeAdminCount] =
+  const [requests, total, offices, pendingCount, approvedCount, autoCount, revertedCount, rejectedCount, oldestPending, activeAdminCount, ownCount] =
     await Promise.all([
     prisma.visitCorrectionRequest.findMany({
       where,
@@ -126,6 +129,9 @@ export async function GET(request: Request) {
       select: { createdAt: true },
     }),
     prisma.user.count({ where: { role: "admin", deactivatedAt: null } }),
+    prisma.visitCorrectionRequest.count({
+      where: { ownByAdmin: true, dayKey: { startsWith: monthPrefix } },
+    }),
   ]);
   const oldestPendingDays = oldestPending
     ? Math.max(0, Math.floor((Date.now() - oldestPending.createdAt.getTime()) / 86_400_000))
@@ -148,6 +154,7 @@ export async function GET(request: Request) {
       });
       return {
         ...r,
+        own: r.ownByAdmin,
         officeName: r.officeLocationId ? names.get(r.officeLocationId) ?? null : null,
         effect,
         phoneSync: phoneSyncPerDevice(syncEvents, inAt, outAt),
@@ -165,6 +172,7 @@ export async function GET(request: Request) {
       autoApproved: autoCount,
       reverted: revertedCount,
       rejected: rejectedCount,
+      own: ownCount,
       month: monthKey,
       oldestPendingDays,
       correctionWindowDays: policy.correctionWindowDays ?? 5,
@@ -191,10 +199,16 @@ export async function POST(request: Request) {
   if (!row) return NextResponse.json({ error: "Not found" }, { status: 404 });
   if (decision === "revert") {
     if (row.userId === admin.id) {
-      return NextResponse.json(
-        { error: "Admins cannot decide their own correction requests" },
-        { status: 403 },
-      );
+      // Another admin can revert an admin's own correction. Self-revert only for the sole admin.
+      const activeAdminCount = await prisma.user.count({
+        where: { role: "admin", deactivatedAt: null },
+      });
+      if (!canDecideOwnCorrection(activeAdminCount)) {
+        return NextResponse.json(
+          { error: "Admins cannot decide their own correction requests" },
+          { status: 403 },
+        );
+      }
     }
     const reverted = await revertCorrection(row, admin.id, reviewNote ?? "");
     if (!reverted.ok) return NextResponse.json({ error: reverted.error }, { status: reverted.status });

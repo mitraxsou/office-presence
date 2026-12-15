@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
+import { officesContainingPin } from "@/lib/office-containment";
 import { isListedOffice } from "@/lib/office-list";
 import { countsAs } from "@/lib/points-format";
 
@@ -41,6 +42,10 @@ type Draft = {
   addressLabel: string | null;
 };
 
+const MAX_MERGE_RADIUS_METERS = 5000;
+
+type MergeDraft = { pendingId: string; targetId: string; radius: string };
+
 const emptyDraft = (): Draft => ({
   id: "",
   name: "",
@@ -63,6 +68,7 @@ export default function OfficesClient() {
   const [msg, setMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<{ id: string; action: OfficeAction } | null>(null);
+  const [merge, setMerge] = useState<MergeDraft | null>(null);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const msgRef = useRef<HTMLParagraphElement>(null);
 
@@ -100,6 +106,18 @@ export default function OfficesClient() {
     [offices],
   );
   const pending = useMemo(() => (offices ?? []).filter((o) => o.status === "pending"), [offices]);
+  const listedFences = useMemo(
+    () =>
+      listed.map((office) => ({
+        id: office.id,
+        name: office.name,
+        lat: office.latitude,
+        lng: office.longitude,
+        radiusMeters: office.radiusMeters,
+        status: office.status,
+      })),
+    [listed],
+  );
 
   useEffect(() => {
     if (searchTimer.current) clearTimeout(searchTimer.current);
@@ -272,12 +290,38 @@ export default function OfficesClient() {
       if (v == null) return;
       points = Number(v);
     }
+    setMerge(null);
     const res = await fetch("/api/admin/offices/pending", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: o.id, decision, pointsPerVisitDay: points }),
     });
     setMsg(res.ok ? { kind: "ok", text: `${o.name} ${decision}d` } : { kind: "error", text: "Review failed" });
+    await load();
+  }
+
+  async function mergeInto(pendingOffice: Office, targetName: string) {
+    if (!merge || merge.pendingId !== pendingOffice.id) return;
+    setBusy(true);
+    setMsg(null);
+    const res = await fetch("/api/admin/offices/pending", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: pendingOffice.id,
+        decision: "merge",
+        targetOfficeId: merge.targetId,
+        radiusMeters: Number(merge.radius),
+      }),
+    });
+    const j = await res.json().catch(() => ({}));
+    setBusy(false);
+    if (!res.ok) {
+      setMsg({ kind: "error", text: typeof j.error === "string" ? j.error : "Merge failed" });
+      return;
+    }
+    setMerge(null);
+    setMsg({ kind: "ok", text: `Merged into ${targetName}` });
     await load();
   }
 
@@ -335,23 +379,102 @@ export default function OfficesClient() {
       {pending.length ? (
         <div className="card" style={{ marginBottom: 16 }}>
           <h2 style={{ marginTop: 0 }}>Suggestions to review</h2>
-          {pending.map((o) => (
-            <div key={o.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, padding: "10px 0", borderTop: "1px solid var(--op-line)" }}>
-              <div>
-                <strong>{o.name}</strong>
-                <div className="muted">{o.addressLabel ?? `${o.latitude.toFixed(5)}, ${o.longitude.toFixed(5)}`}</div>
-                <div className="muted">Suggested by {o.createdBy?.email ?? "someone"}</div>
+          {pending.map((o) => {
+            const matches = officesContainingPin(
+              { lat: o.latitude, lng: o.longitude },
+              listedFences,
+            );
+            return (
+              <div key={o.id} style={{ padding: "10px 0", borderTop: "1px solid var(--op-line)" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                  <div>
+                    <strong>{o.name}</strong>
+                    <div className="muted">{o.addressLabel ?? `${o.latitude.toFixed(5)}, ${o.longitude.toFixed(5)}`}</div>
+                    <div className="muted">Suggested by {o.createdBy?.email ?? "someone"}</div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void decidePending(o, "approve")}>
+                      Approve
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void decidePending(o, "reject")}>
+                      Reject
+                    </button>
+                  </div>
+                </div>
+                {matches.map((match) => {
+                  const open = merge?.pendingId === o.id && merge.targetId === match.id;
+                  const radiusNum = open ? Number(merge.radius) : match.radiusMeters;
+                  const radiusOk =
+                    Number.isFinite(radiusNum) &&
+                    radiusNum >= match.radiusMeters &&
+                    radiusNum <= MAX_MERGE_RADIUS_METERS;
+                  return (
+                    <div key={match.id} style={{ marginTop: 8 }}>
+                      <div className="muted">
+                        Inside {match.name} ({Math.round(match.distanceMeters)} m from centre, radius {match.radiusMeters} m).
+                      </div>
+                      {open && merge ? (
+                        <div style={{ display: "grid", gap: 8, marginTop: 8, maxWidth: 440 }}>
+                          <div className="muted">The existing office keeps its name, centre, and points.</div>
+                          {match.status === "inactive" ? <div className="muted">It stays deactivated.</div> : null}
+                          <label className="field">
+                            <span className="lab">Radius (m)</span>
+                            <input
+                              type="number"
+                              min={match.radiusMeters}
+                              max={MAX_MERGE_RADIUS_METERS}
+                              step="any"
+                              value={merge.radius}
+                              onChange={(e) =>
+                                setMerge({ pendingId: o.id, targetId: match.id, radius: e.target.value })
+                              }
+                            />
+                          </label>
+                          <div className="muted">
+                            This pin is already inside. Raise the radius only if you want the fence larger.
+                          </div>
+                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={busy}
+                              onClick={() => setMerge(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={busy || !radiusOk}
+                              onClick={() => void mergeInto(o, match.name)}
+                            >
+                              Merge office
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ marginTop: 6 }}
+                          disabled={busy}
+                          onClick={() =>
+                            setMerge({
+                              pendingId: o.id,
+                              targetId: match.id,
+                              radius: String(match.radiusMeters),
+                            })
+                          }
+                        >
+                          Merge into {match.name}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void decidePending(o, "approve")}>
-                  Approve
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void decidePending(o, "reject")}>
-                  Reject
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
@@ -480,6 +603,19 @@ export default function OfficesClient() {
                         {draft.addressLabel ??
                           o.addressLabel ??
                           `${Number(draft.latitude || o.latitude).toFixed(5)}, ${Number(draft.longitude || o.longitude).toFixed(5)}`}
+                      </div>
+                      <div
+                        style={{ display: "flex", flexWrap: "wrap", gap: "4px 18px", marginTop: 8, fontSize: 13 }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <span>
+                          <span className="muted">Latitude </span>
+                          <code style={{ userSelect: "all" }}>{draft.latitude || String(o.latitude)}</code>
+                        </span>
+                        <span>
+                          <span className="muted">Longitude </span>
+                          <code style={{ userSelect: "all" }}>{draft.longitude || String(o.longitude)}</code>
+                        </span>
                       </div>
                       <div
                         style={{

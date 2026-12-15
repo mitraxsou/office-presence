@@ -13,10 +13,12 @@ export function DayTimeline({
   intervals,
   timezone,
   showLegend = true,
+  unusual,
 }: {
   intervals: DayInterval[];
   timezone: string;
   showLegend?: boolean;
+  unusual?: (seg: { startMin: number; endMin: number; officeKey: string }) => boolean;
 }) {
   if (!intervals.length) return null;
   const { startMin, endMin, labels, segs } = timelineSegments(intervals, timezone);
@@ -30,7 +32,7 @@ export function DayTimeline({
           return (
             <i
               key={i}
-              className={TONE_CLASS[s.tone] ?? "a"}
+              className={`${TONE_CLASS[s.tone] ?? "a"}${unusual?.(s) ? " unusual" : ""}`}
               style={{ left: `${left}%`, width: `${width}%` }}
             />
           );

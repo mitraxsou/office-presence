@@ -118,6 +118,7 @@ Frames: P / Today / In, second office; P / Month / Day with several offices; W /
 
 Frames: W / Admin / Person visits and its Edit day, Add visit, Saved, Change history, Own record states; W / Admin / Users / Edit user, full and Saved.
 - Admins can change any visit's office, In and Out, add or remove visits, add a missing day, or stop a day from counting. Changes apply on Save with no approval step.
+- Admins can delete a day. A reason is required. History keeps before and after. Phone check-ins for that day are removed.
 - A reason is required for visit edits and is stored with before and after values in Change history (read only, exportable).
 - Edited days show "Edited by admin" everywhere, including the employee's Month. "Tell <name> about this change" is on by default.
 - Saving an edit on a day with a pending correction closes that request as "Resolved by admin".

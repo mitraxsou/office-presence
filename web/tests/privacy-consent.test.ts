@@ -20,6 +20,7 @@ vi.mock("@/lib/db", () => ({
       }),
       findMany: vi.fn(async () => []),
     },
+    visitExclusion: { findMany: vi.fn(async () => []) },
     user: { update: mocks.userUpdate },
     auditLog: { create: mocks.audit },
     $transaction: (ops: Promise<unknown>[]) => Promise.all(ops),

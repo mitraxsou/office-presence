@@ -51,6 +51,10 @@ class VisitCalculatorTest {
                 timezone = r.getString("timezone"),
                 fenceRadiusMeters = r.getDouble("fenceRadiusMeters"),
                 sampleIntervalMinutes = r.optInt("sampleIntervalMinutes", 10),
+                // Shared cases lock visit math from before short-visit cleanup.
+                // A missing minimum means do not clean.
+                minVisitMinutes = if (r.has("minVisitMinutes")) r.getInt("minVisitMinutes") else 0,
+                mergeWindowMinutes = if (r.has("mergeWindowMinutes")) r.getInt("mergeWindowMinutes") else 15,
             )
             val events = mutableListOf<PresenceEventInput>()
             val evArr = c.getJSONArray("events")
@@ -158,7 +162,7 @@ class VisitCalculatorTest {
     @Test
     fun fifteenSecondGapSplitsVisit() {
         val result = VisitCalculator.compute(
-            PresenceRules(gapMinutes = 0, gapSeconds = 15, dayHours = 5.0),
+            PresenceRules(gapMinutes = 0, gapSeconds = 15, dayHours = 5.0, minVisitMinutes = 0),
             listOf(
                 PresenceEventInput("enter", "2026-10-27T04:00:00.000Z", 12.97, 77.59, 10.0, false),
                 PresenceEventInput("sample", "2026-10-27T04:00:10.000Z", 12.97, 77.59, 10.0, false),
@@ -172,7 +176,7 @@ class VisitCalculatorTest {
     @Test
     fun midnightBoundaryStartsAndCountsTheNewLocalDay() {
         val result = VisitCalculator.compute(
-            PresenceRules(timezone = "Asia/Kolkata"),
+            PresenceRules(timezone = "Asia/Kolkata", minVisitMinutes = 0),
             listOf(
                 PresenceEventInput("check_in", "2026-10-27T17:30:00.000Z", officeLocationId = "kol"),
                 PresenceEventInput("check_out", "2026-10-27T18:30:00.000Z", officeLocationId = "kol"),
@@ -235,5 +239,236 @@ class VisitCalculatorTest {
         assertTrue(result.targetMet)
         assertEquals(null, result.days[1].firstIn)
         assertEquals("a", result.days[0].exception?.id)
+    }
+
+    private fun kolkataRules() = PresenceRules(
+        gapMinutes = 15,
+        dayHours = 5.0,
+        monthlyDaysTarget = 8,
+        monthlyPointsTarget = 8,
+        timezone = "Asia/Kolkata",
+        fenceRadiusMeters = 100.0,
+        sampleIntervalMinutes = 5,
+        // Close-rule cases keep a 0 minute visit, so cleanup stays off.
+        minVisitMinutes = 0,
+    )
+
+    private val scp = OfficeFenceInput(22.57, 88.36, 100.0, "scp", 1)
+
+    private fun insideSample(at: String) = PresenceEventInput(
+        "sample", at, 22.57, 88.36, 5.0, officeLocationId = "scp",
+    )
+
+    private fun assertInstant(expected: String, actual: String) {
+        assertEquals(Instant.parse(expected), Instant.parse(actual))
+    }
+
+    @Test
+    fun lateCheckOutEndsAtLastInsideSampleNotMidnight() {
+        val now = Instant.parse("2026-11-17T04:00:00.000Z").toEpochMilli()
+        val result = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                insideSample("2026-11-16T14:52:00.000Z"),
+                PresenceEventInput("check_out", "2026-11-16T18:30:00.000Z", officeLocationId = "scp"),
+                PresenceEventInput("check_in", "2026-11-16T18:30:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+            now = now,
+        )
+        assertInstant("2026-11-16T14:52:00.000Z", result.visits[0].endAt)
+        assertEquals(0.0, result.visits[0].hours, 0.001)
+        assertEquals(0.0, result.days.first { it.dayKey == "2026-11-16" }.hours, 0.001)
+        assertEquals(1, result.days.first { it.dayKey == "2026-11-16" }.points)
+        assertEquals(listOf(1, 1), result.days.map { it.points })
+        assertEquals(2, result.totalPoints)
+    }
+
+    @Test
+    fun checkOutInsideContinueWindowEndsAtCheckOut() {
+        val onWindow = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                insideSample("2026-11-16T14:52:00.000Z"),
+                PresenceEventInput("check_out", "2026-11-16T15:12:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertEquals(1, onWindow.visits.size)
+        assertInstant("2026-11-16T15:12:00.000Z", onWindow.visits[0].endAt)
+        assertEquals(20.0 / 60.0, onWindow.visits[0].hours, 0.001)
+        assertEquals(1, onWindow.totalPoints)
+
+        val pastWindow = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                insideSample("2026-11-16T14:52:00.000Z"),
+                PresenceEventInput("check_out", "2026-11-16T15:13:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertInstant("2026-11-16T14:52:00.000Z", pastWindow.visits[0].endAt)
+        assertEquals(0.0, pastWindow.visits[0].hours, 0.001)
+        assertEquals(1, pastWindow.totalPoints)
+    }
+
+    @Test
+    fun sampleOutsideFenceDoesNotCountFromOfficeId() {
+        val missed = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                PresenceEventInput("sample", "2026-11-16T15:02:00.000Z", 23.1, 88.9, 5.0, officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertTrue(missed.visits.isEmpty())
+        assertEquals(0, missed.totalPoints)
+
+        val extended = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                insideSample("2026-11-16T14:52:00.000Z"),
+                PresenceEventInput("sample", "2026-11-16T15:02:00.000Z", 23.1, 88.9, 5.0, officeLocationId = "scp"),
+                PresenceEventInput("check_out", "2026-11-16T18:30:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertEquals(1, extended.visits.size)
+        assertInstant("2026-11-16T14:52:00.000Z", extended.visits[0].endAt)
+        assertEquals(1, extended.totalPoints)
+    }
+
+    @Test
+    fun sampleWithOfficeIdAndNoCoordinatesStillCounts() {
+        val result = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                PresenceEventInput("sample", "2026-11-16T14:52:00.000Z", officeLocationId = "scp"),
+                PresenceEventInput("check_out", "2026-11-16T15:13:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertEquals(1, result.visits.size)
+        assertInstant("2026-11-16T14:52:00.000Z", result.visits[0].endAt)
+        assertEquals(1, result.totalPoints)
+    }
+
+    @Test
+    fun declaredCheckInSpanStaysWhenThereIsNoSample() {
+        val result = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                PresenceEventInput("check_in", "2026-11-16T04:00:00.000Z", officeLocationId = "scp"),
+                PresenceEventInput("check_out", "2026-11-16T06:00:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertInstant("2026-11-16T06:00:00.000Z", result.visits[0].endAt)
+        assertEquals(2.0, result.visits[0].hours, 0.001)
+        assertEquals(1, result.totalPoints)
+    }
+
+    @Test
+    fun twoStopsAtTheSameOfficeAwardOnePoint() {
+        val result = VisitCalculator.compute(
+            kolkataRules(),
+            listOf(
+                insideSample("2026-11-16T04:00:00.000Z"),
+                PresenceEventInput("check_out", "2026-11-16T04:10:00.000Z", officeLocationId = "scp"),
+                insideSample("2026-11-16T06:00:00.000Z"),
+                PresenceEventInput("check_out", "2026-11-16T06:10:00.000Z", officeLocationId = "scp"),
+            ),
+            offices = listOf(scp),
+        )
+        assertEquals(2, result.visits.size)
+        assertEquals(1, result.visitDays)
+        assertEquals(1, result.totalPoints)
+    }
+
+    @Test
+    fun midnightSplitRequiresAFreshInsideSample() {
+        val boundary = Instant.parse("2026-11-16T18:30:00.000Z").toEpochMilli()
+        val fresh = boundary - 5 * 60_000L
+        val stale = boundary - 3 * 60 * 60_000L
+        assertEquals("scp", MidnightBoundary.midnightSplitOfficeId(fresh, boundary, 15, 5, "scp"))
+        assertEquals(null, MidnightBoundary.midnightSplitOfficeId(fresh, boundary, 15, 5, ""))
+        assertEquals(null, MidnightBoundary.midnightSplitOfficeId(fresh, boundary, 15, 5, null))
+        assertEquals(null, MidnightBoundary.midnightSplitOfficeId(stale, boundary, 15, 5, "scp"))
+    }
+
+    @Test
+    fun computeLeavesOutAVisitUnderTheMinimum() {
+        val office = OfficeFenceInput(12.97, 77.59, 100.0, "blr", 1)
+        val result = VisitCalculator.compute(
+            PresenceRules(minVisitMinutes = 5, mergeWindowMinutes = 15),
+            listOf(
+                PresenceEventInput("enter", "2026-10-27T04:00:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+                PresenceEventInput("exit", "2026-10-27T04:02:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+            ),
+            offices = listOf(office),
+            now = Instant.parse("2026-10-27T06:00:00.000Z").toEpochMilli(),
+        )
+        assertTrue(result.visits.isEmpty())
+        assertEquals(0, result.totalPoints)
+        assertEquals(1, result.shortVisitClean.cleaned.size)
+        assertEquals("left_out", result.shortVisitClean.cleaned[0].action)
+    }
+
+    @Test
+    fun computeMergesAShortVisitIntoTheSameOffice() {
+        val office = OfficeFenceInput(12.97, 77.59, 100.0, "blr", 1)
+        val rules = PresenceRules(
+            gapMinutes = 5,
+            sampleIntervalMinutes = 0,
+            minVisitMinutes = 5,
+            mergeWindowMinutes = 15,
+        )
+        val result = VisitCalculator.compute(
+            rules,
+            listOf(
+                PresenceEventInput("enter", "2026-10-27T04:00:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+                PresenceEventInput("exit", "2026-10-27T04:02:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+                PresenceEventInput("enter", "2026-10-27T04:12:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+                PresenceEventInput("exit", "2026-10-27T09:00:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+            ),
+            offices = listOf(office),
+            now = Instant.parse("2026-10-27T10:00:00.000Z").toEpochMilli(),
+        )
+        assertEquals(1, result.visits.size)
+        assertInstant("2026-10-27T04:00:00.000Z", result.visits[0].startAt)
+        assertInstant("2026-10-27T09:00:00.000Z", result.visits[0].endAt)
+        assertEquals(1, result.totalPoints)
+        assertEquals(1, result.shortVisitClean.droppedPairs.size)
+    }
+
+    @Test
+    fun computeKeepsAnOpenVisitUnderTheMinimum() {
+        val office = OfficeFenceInput(12.97, 77.59, 100.0, "blr", 1)
+        val result = VisitCalculator.compute(
+            PresenceRules(minVisitMinutes = 5, mergeWindowMinutes = 15, sampleIntervalMinutes = 0, gapMinutes = 15),
+            listOf(
+                PresenceEventInput("enter", "2026-10-27T04:00:00.000Z", 12.97, 77.59, 10.0, officeLocationId = "blr"),
+            ),
+            offices = listOf(office),
+            now = Instant.parse("2026-10-27T04:02:00.000Z").toEpochMilli(),
+        )
+        assertEquals(1, result.visits.size)
+        assertTrue(result.visits[0].open)
+        assertTrue(result.shortVisitClean.cleaned.isEmpty())
+    }
+
+    @Test
+    fun overnightVisitStillSplitsAcrossLocalDays() {
+        val result = VisitCalculator.compute(
+            PresenceRules(timezone = "Asia/Kolkata", minVisitMinutes = 5, mergeWindowMinutes = 15),
+            listOf(
+                PresenceEventInput("check_in", "2026-10-27T14:30:00.000Z", officeLocationId = "kol"),
+                PresenceEventInput("check_out", "2026-10-27T20:30:00.000Z", officeLocationId = "kol"),
+            ),
+            now = Instant.parse("2026-10-28T04:00:00.000Z").toEpochMilli(),
+        )
+        assertEquals(2, result.visits.size)
+        assertEquals(listOf("2026-10-27", "2026-10-28"), result.days.map { it.dayKey })
+        assertEquals(listOf(4.0, 2.0), result.days.map { it.hours })
     }
 }

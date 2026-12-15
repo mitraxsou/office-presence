@@ -8,6 +8,7 @@ import { recomputeUserPresence, touchStatusFromLatestEvidence } from "@/lib/pres
 import { listActiveOffices } from "@/lib/offices";
 import { getPolicy } from "@/lib/policy";
 import { CHECK_OUT_PAIR_WINDOW_MS, checkInEvidenceWindowMs, decideTrust } from "@/lib/ingest-trust";
+import { ADMIN_DAY_DELETE_PREFIX, eventTimeInAdminDayDelete } from "@/lib/ingest-deleted-day";
 import { hasCurrentConsent } from "@/lib/consent";
 
 const eventSchema = z.object({
@@ -66,6 +67,18 @@ export async function POST(request: Request) {
   const nowMs = Date.now();
   const rejectMock = rules.rejectMockLocations !== false && !user.isTestAccount && !user.isDummy;
   const events = [...parsed.data.events].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const batchStart = new Date(Date.parse(events[0].at));
+  const batchEnd = new Date(Date.parse(events[events.length - 1].at));
+  // One lookup for the whole batch. Half-open windows: start inclusive, end exclusive.
+  const deletedDayWindowsPromise = prisma.visitExclusion.findMany({
+    where: {
+      userId: user.id,
+      reason: { startsWith: ADMIN_DAY_DELETE_PREFIX },
+      startAt: { lte: batchEnd },
+      endAt: { gt: batchStart },
+    },
+    select: { startAt: true, endAt: true },
+  });
   const checkOutTimes = new Set(
     events.filter((e) => e.type === "check_out").map((e) => Date.parse(e.at)),
   );
@@ -104,11 +117,20 @@ export async function POST(request: Request) {
     for (const s of storedOuts) checkOutTimes.add(s.recordedAt.getTime());
   }
 
+  const deletedDayWindows = (await deletedDayWindowsPromise).map((row) => ({
+    startMs: row.startAt.getTime(),
+    endMs: row.endAt.getTime(),
+  }));
+
   let accepted = 0;
   let rejected = 0;
   const rejectedReasons: Record<string, number> = {};
   for (const ev of events) {
     const atMs = Date.parse(ev.at);
+    if (eventTimeInAdminDayDelete(atMs, deletedDayWindows)) {
+      // Deleted day: same as a duplicate clientEventId. Success, not stored, phone will not retry.
+      continue;
+    }
     const decision = decideTrust(
       {
         type: ev.type,

@@ -15,6 +15,10 @@ data class PresenceRules(
     val timezone: String = "Asia/Kolkata",
     val fenceRadiusMeters: Double = 100.0,
     val sampleIntervalMinutes: Int = 10,
+    /** Visits shorter than this are merged or left out. 0 disables cleanup. */
+    val minVisitMinutes: Int = 5,
+    /** Same-office visit whose start or end is within this many minutes. */
+    val mergeWindowMinutes: Int = 15,
 ) {
     fun gapMs(): Long =
         if (gapSeconds != null && gapSeconds > 0) gapSeconds * 1000L
@@ -93,6 +97,8 @@ data class ComputeResult(
     /** totalPoints >= monthlyPointsTarget. */
     val targetMet: Boolean = false,
     val days: List<DayPoints> = emptyList(),
+    /** Pre-split visits after short-visit cleanup. Upload uses this, not the day-split list. */
+    val shortVisitClean: ShortVisitCleaner.Result = ShortVisitCleaner.Result(emptyList(), emptyList(), emptyList()),
 )
 
 /** Mirrors web/src/lib/visit-calculator.ts. Shared cases live in shared/visit-cases.json. */
@@ -145,13 +151,25 @@ object VisitCalculator {
         var openOfficeId: String? = null
         var pendingExit: Long? = null
         var openSnapshot: Int? = null
+        // Sample or enter in the open visit. A check_in alone is a declared span.
+        var sawMeasuredInside = false
 
         fun addSnapshot(event: PresenceEventInput) {
             val s = event.pointsAtMatch?.coerceAtLeast(0) ?: return
             openSnapshot = openSnapshot?.let { maxOf(it, s) } ?: s
         }
 
-        fun reset() { openStart = null; lastGood = null; openOfficeId = null; openSnapshot = null }
+        fun noteMeasured(event: PresenceEventInput) {
+            if (event.type == "sample" || event.type == "enter") sawMeasuredInside = true
+        }
+
+        fun reset() {
+            openStart = null
+            lastGood = null
+            openOfficeId = null
+            openSnapshot = null
+            sawMeasuredInside = false
+        }
 
         fun closeOpen(endMs: Long, markOpen: Boolean = false) {
             val start = openStart
@@ -171,14 +189,14 @@ object VisitCalculator {
             }
             for (seg in trimAroundAdmin(start, end, adminRanges)) {
                 if (covered(seg.first, seg.second, exclusions)) continue
-                for (ds in splitAtLocalMidnights(seg.first, seg.second, zone)) {
-                    auto += ComputedVisit(
-                        iso(ds.first), iso(ds.second), openSource,
-                        hoursBetween(ds.first, ds.second), openOfficeId,
-                        open = markOpen && ds.second == end,
-                        pointsSnapshot = snapshot,
-                    )
-                }
+                // Midnight split runs after short-visit cleanup so a real overnight stay
+                // is still one visit while it is cleaned, then cut into local days.
+                auto += ComputedVisit(
+                    iso(seg.first), iso(seg.second), openSource,
+                    hoursBetween(seg.first, seg.second), openOfficeId,
+                    open = markOpen && seg.second == end,
+                    pointsSnapshot = snapshot,
+                )
             }
             reset()
         }
@@ -193,7 +211,12 @@ object VisitCalculator {
             val at = parse(event.at)
             if (event.type == "check_out") {
                 pendingExit = null
-                closeOpen(at)
+                val lastInside = lastGood
+                if (sawMeasuredInside && openStart != null && lastInside != null && at - lastInside > continueMs) {
+                    closeOpen(lastInside)
+                } else {
+                    closeOpen(at)
+                }
                 continue
             }
             if (event.type == "exit") {
@@ -207,7 +230,7 @@ object VisitCalculator {
                 else -> null
             }
             val inside = event.type == "check_in" || event.type == "enter" ||
-                event.officeLocationId != null || matched != null ||
+                officeIdCountsAsInside(event, fences) || matched != null ||
                 (office != null && isInside(event, office, rules))
             if (!inside) {
                 val exitAt = pendingExit
@@ -230,6 +253,7 @@ object VisitCalculator {
                 openSource = if (event.type == "check_in") "manual" else "auto"
                 openOfficeId = startOffice
                 addSnapshot(event)
+                noteMeasured(event)
                 continue
             }
             val lg = lastGood
@@ -239,6 +263,7 @@ object VisitCalculator {
                 openSource = if (event.type == "check_in") "manual" else "auto"
                 openOfficeId = startOffice
                 addSnapshot(event)
+                noteMeasured(event)
                 continue
             }
             val evOffice = event.officeLocationId ?: matched?.id
@@ -248,11 +273,13 @@ object VisitCalculator {
                 openSource = if (event.type == "check_in") "manual" else "auto"
                 openOfficeId = evOffice
                 addSnapshot(event)
+                noteMeasured(event)
                 continue
             }
             lastGood = at
             if (evOffice != null) openOfficeId = evOffice
             addSnapshot(event)
+            noteMeasured(event)
         }
         if (pendingExit != null) {
             val exitAt = pendingExit!!
@@ -265,7 +292,7 @@ object VisitCalculator {
         }
 
         val pointsByOffice = pointFences.mapNotNull { f -> f.id?.let { it to f.pointsPerVisitDay } }.toMap()
-        val visits = (adminComputed + auto)
+        val awarded = (adminComputed + auto)
             .flatMap { trimVisitAroundExclusions(it, exclusions) }
             .sortedBy { parse(it.startAt) }.map { v ->
             if (v.source == "admin") {
@@ -276,6 +303,15 @@ object VisitCalculator {
                 v.copy(pointsAwarded = v.pointsSnapshot ?: pointsByOffice[v.officeLocationId ?: ""] ?: 1)
             }
         }
+        val clean = ShortVisitCleaner.cleanShortVisits(
+            awarded,
+            rules.minVisitMinutes,
+            rules.mergeWindowMinutes,
+        )
+        val retrimmed = clean.visits.flatMap { trimVisitAroundExclusions(it, exclusions) }
+        val visits = retrimmed
+            .flatMap { splitComputedVisit(it, zone) }
+            .sortedBy { parse(it.startAt) }
         val days = mergeExceptionDays(computeDayPoints(visits, zone, pointsByOffice, exclusions), exceptionDays)
         val total = days.sumOf { it.hours }
         val totalPoints = days.sumOf { it.points }
@@ -287,7 +323,26 @@ object VisitCalculator {
             totalPoints = totalPoints,
             targetMet = totalPoints >= rules.monthlyPointsTarget,
             days = days,
+            shortVisitClean = clean.copy(visits = retrimmed),
         )
+    }
+
+    /** Cut a kept visit into local days. Admin and correction visits stay as one span. */
+    private fun splitComputedVisit(visit: ComputedVisit, zone: ZoneId): List<ComputedVisit> {
+        if (visit.source != "auto" && visit.source != "manual") return listOf(visit)
+        val start = parse(visit.startAt)
+        val end = parse(visit.endAt)
+        if (end <= start) return listOf(visit)
+        val parts = splitAtLocalMidnights(start, end, zone)
+        if (parts.size <= 1) return listOf(visit)
+        return parts.map { (segStart, segEnd) ->
+            visit.copy(
+                startAt = iso(segStart),
+                endAt = iso(segEnd),
+                hours = hoursBetween(segStart, segEnd),
+                open = visit.open && segEnd == end,
+            )
+        }
     }
 
     fun computeDayPoints(
@@ -396,6 +451,18 @@ object VisitCalculator {
         val h = Math.sin(dLat / 2).let { it * it } +
             Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2).let { it * it }
         return 2 * r * Math.asin(Math.min(1.0, Math.sqrt(h)))
+    }
+
+    /**
+     * officeLocationId alone is not an inside sample when the fix has coordinates
+     * that miss every known fence. A sample with no coordinates still counts.
+     */
+    private fun officeIdCountsAsInside(event: PresenceEventInput, fences: List<OfficeFenceInput>): Boolean {
+        if (event.officeLocationId == null) return false
+        if (event.type != "sample" || event.lat == null || event.lng == null || fences.isEmpty()) return true
+        val lat = event.lat
+        val lng = event.lng
+        return fences.any { haversine(lat, lng, it.lat, it.lng) <= it.radiusMeters }
     }
 
     private fun isInside(e: PresenceEventInput, office: OfficeFenceInput?, rules: PresenceRules): Boolean {

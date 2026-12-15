@@ -28,7 +28,17 @@ export type PresenceRules = {
   allowExceptionsInClosedMonths?: boolean;
   /** Managers may decide corrections for people in their scope. */
   managersDecideCorrections?: boolean;
+  /** Visits under this many minutes are merged into a nearby same-office visit, or left out. */
+  minVisitMinutes?: number;
+  /** A short visit joins a same-office visit that starts or ends within this many minutes. */
+  mergeWindowMinutes?: number;
+  /** auto | another_admin. Server only. Never sent to the phone. */
+  adminSelfMode?: AdminSelfMode;
 };
+
+export type AdminSelfMode = "auto" | "another_admin";
+export const DEFAULT_MIN_VISIT_MINUTES = 5;
+export const DEFAULT_MERGE_WINDOW_MINUTES = 15;
 
 export type PresenceEventInput = {
   type: "enter" | "sample" | "exit" | "check_in" | "check_out";
@@ -111,8 +121,28 @@ export type DayPointsResult = {
   exception?: { id: string; points: number } | null;
 };
 
+/** One short visit that clean-up merged into a neighbour or left out. No coordinates. */
+export type CleanedEntry = {
+  officeLocationId: string | null;
+  startAt: string;
+  endAt: string;
+  minutes: number;
+  action: "merged" | "left_out";
+  /** Start of the visit it joined, as it was before the join. Null when left out. */
+  mergedIntoStartAt: string | null;
+  reason: string;
+};
+
+export type CleanOptions = {
+  minVisitMinutes: number;
+  mergeWindowMinutes: number;
+  timezone?: string;
+};
+
 export type ComputeResult = {
   visits: ComputedVisit[];
+  /** Short visits merged or left out by clean-up. Empty when clean-up is off. */
+  cleaned: CleanedEntry[];
   totalHours: number;
   /** Advisory only: total hours reached the dayHours figure. Never gates points. */
   dayMet: boolean;
@@ -275,6 +305,18 @@ function isInsideOffice(
   return distance <= office.radiusMeters;
 }
 
+/**
+ * officeLocationId alone is not an inside sample when the fix has coordinates
+ * that miss every known fence. A sample with no coordinates still counts.
+ */
+function officeIdCountsAsInside(event: PresenceEventInput, fences: OfficeFenceInput[]): boolean {
+  if (event.officeLocationId == null) return false;
+  if (event.type !== "sample" || event.lat == null || event.lng == null || fences.length === 0) return true;
+  const lat = event.lat;
+  const lng = event.lng;
+  return fences.some((fence) => haversineMeters(lat, lng, fence.lat, fence.lng) <= fence.radiusMeters);
+}
+
 function coveredByExclusion(
   startMs: number,
   endMs: number,
@@ -399,6 +441,170 @@ export function matchNearestOffice(
   return best;
 }
 
+function clockLabel(ms: number, timezone: string): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  })
+    .format(new Date(ms))
+    .replace(/\s?(AM|PM)$/, (_, ap: string) => ` ${ap.toLowerCase()}`);
+}
+
+/** Server-built reason for a cleaned visit, for example "0 m, no visit within 15 min". */
+export function cleanedReason(
+  entry: Pick<CleanedEntry, "startAt" | "endAt" | "action" | "mergedIntoStartAt">,
+  opts: { mergeWindowMinutes: number; timezone?: string },
+): string {
+  const tz = opts.timezone || "Asia/Kolkata";
+  const minutes = Math.max(0, Math.round((toMs(entry.endAt) - toMs(entry.startAt)) / 60_000));
+  if (entry.action === "left_out" || !entry.mergedIntoStartAt) {
+    return `${minutes} m, no visit within ${opts.mergeWindowMinutes} min`;
+  }
+  const joined = toMs(entry.mergedIntoStartAt);
+  if (joined >= toMs(entry.endAt)) {
+    return `${minutes} m, next visit at the same office starts ${clockLabel(joined, tz)}`;
+  }
+  return `${minutes} m, previous visit at the same office started ${clockLabel(joined, tz)}`;
+}
+
+type CleanNode = { visit: ComputedVisit; start: number; end: number; removed: boolean };
+
+function officeKeyOf(visit: ComputedVisit): string {
+  return visit.officeLocationId ?? "";
+}
+
+/**
+ * Short visit clean-up. A visit under minVisitMinutes joins the nearest visit at the same
+ * office that starts or ends within mergeWindowMinutes, provided no visit at another office
+ * lies between them. Otherwise it is left out. Only auto and manual visits are cleaned or
+ * merged into; admin and correction visits are never touched. Open visits are never cleaned.
+ * Run it on whole visits, before they are split at local midnight.
+ */
+export function cleanShortVisits(
+  visits: ComputedVisit[],
+  opts: CleanOptions,
+): { visits: ComputedVisit[]; cleaned: CleanedEntry[] } {
+  const minMs = Math.max(0, opts.minVisitMinutes) * 60_000;
+  if (minMs <= 0) return { visits, cleaned: [] };
+  const windowMs = Math.max(0, opts.mergeWindowMinutes) * 60_000;
+  const nodes: CleanNode[] = visits.map((visit) => ({
+    visit: { ...visit },
+    start: toMs(visit.startAt),
+    end: toMs(visit.endAt),
+    removed: false,
+  }));
+  const cleanable = (n: CleanNode) => n.visit.source === "auto" || n.visit.source === "manual";
+  const order = nodes
+    .filter((n) => cleanable(n) && n.visit.open !== true && n.end - n.start < minMs)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const cleaned: Array<{ entry: Omit<CleanedEntry, "reason" | "minutes">; sortAt: number }> = [];
+
+  const blockedBetween = (from: number, to: number, key: string, skip: CleanNode[]) =>
+    nodes.some((n) => {
+      if (n.removed || skip.includes(n) || officeKeyOf(n.visit) === key) return false;
+      if (n.start === n.end) return n.start > from && n.start < to;
+      return n.start < to && n.end > from;
+    });
+
+  for (const short of order) {
+    if (short.removed) continue;
+    const key = officeKeyOf(short.visit);
+    let best: { node: CleanNode; gap: number; before: boolean } | null = null;
+    for (const other of nodes) {
+      if (other === short || other.removed || !cleanable(other) || officeKeyOf(other.visit) !== key) continue;
+      const before = other.end <= short.start;
+      const after = other.start >= short.end;
+      if (!before && !after) continue;
+      const gap = before ? short.start - other.end : other.start - short.end;
+      if (gap > windowMs) continue;
+      const from = before ? other.end : short.end;
+      const to = before ? short.start : other.start;
+      if (blockedBetween(from, to, key, [short, other])) continue;
+      if (!best || gap < best.gap || (gap === best.gap && before && !best.before)) {
+        best = { node: other, gap, before };
+      }
+    }
+    short.removed = true;
+    if (best) {
+      const target = best.node;
+      const targetStart = target.start;
+      target.start = Math.min(target.start, short.start);
+      target.end = Math.max(target.end, short.end);
+      const a = target.visit.pointsAwarded;
+      const b = short.visit.pointsAwarded;
+      if (a != null || b != null) target.visit.pointsAwarded = Math.max(a ?? 0, b ?? 0);
+      cleaned.push({
+        sortAt: short.start,
+        entry: {
+          officeLocationId: short.visit.officeLocationId ?? null,
+          startAt: new Date(short.start).toISOString(),
+          endAt: new Date(short.end).toISOString(),
+          action: "merged",
+          mergedIntoStartAt: new Date(targetStart).toISOString(),
+        },
+      });
+    } else {
+      cleaned.push({
+        sortAt: short.start,
+        entry: {
+          officeLocationId: short.visit.officeLocationId ?? null,
+          startAt: new Date(short.start).toISOString(),
+          endAt: new Date(short.end).toISOString(),
+          action: "left_out",
+          mergedIntoStartAt: null,
+        },
+      });
+    }
+  }
+
+  const kept = nodes
+    .filter((n) => !n.removed)
+    .map((n) => {
+      if (n.start === toMs(n.visit.startAt) && n.end === toMs(n.visit.endAt)) return n.visit;
+      return {
+        ...n.visit,
+        startAt: new Date(n.start).toISOString(),
+        endAt: new Date(n.end).toISOString(),
+        hours: hoursBetween(n.start, n.end),
+      };
+    });
+  const out: CleanedEntry[] = cleaned
+    .sort((a, b) => a.sortAt - b.sortAt)
+    .map(({ entry }) => ({
+      ...entry,
+      minutes: Math.max(0, Math.round((toMs(entry.endAt) - toMs(entry.startAt)) / 60_000)),
+      reason: cleanedReason(entry, { mergeWindowMinutes: opts.mergeWindowMinutes, timezone: opts.timezone }),
+    }));
+  return { visits: kept, cleaned: out };
+}
+
+/**
+ * Old apps wrote a check_out and a check_in at the same instant, at local midnight, for the
+ * same office. That pair is bookkeeping. It must never end or start a visit.
+ */
+export function dropMidnightPairs(events: PresenceEventInput[], timezone: string): PresenceEventInput[] {
+  const drop = new Set<PresenceEventInput>();
+  const ins = events.filter((e) => e.type === "check_in");
+  for (const out of events) {
+    if (out.type !== "check_out") continue;
+    const at = toMs(out.at);
+    if (Number.isNaN(at)) continue;
+    if (localDayBounds(dayKeyInTz(new Date(at), timezone), timezone).startMs !== at) continue;
+    const mate = ins.find(
+      (e) =>
+        !drop.has(e) &&
+        toMs(e.at) === at &&
+        (e.officeLocationId == null || out.officeLocationId == null || e.officeLocationId === out.officeLocationId),
+    );
+    if (!mate) continue;
+    drop.add(out);
+    drop.add(mate);
+  }
+  return drop.size ? events.filter((e) => !drop.has(e)) : events;
+}
+
 export function computeVisits(args: {
   rules: PresenceRules;
   events: PresenceEventInput[];
@@ -456,9 +662,10 @@ export function computeVisits(args: {
     });
   });
 
-  const realEvents = [...args.events]
-    .filter((e) => !e.simulated)
-    .sort((a, b) => toMs(a.at) - toMs(b.at));
+  const realEvents = dropMidnightPairs(
+    [...args.events].filter((e) => !e.simulated),
+    rules.timezone,
+  ).sort((a, b) => toMs(a.at) - toMs(b.at));
 
   const autoVisits: ComputedVisit[] = [];
   let openStart: number | null = null;
@@ -474,8 +681,13 @@ export function computeVisits(args: {
     if (s != null) openSnapshot = openSnapshot == null ? s : Math.max(openSnapshot, s);
   };
   // Geofence exit is often a bad fix. Keep the visit open until the gap passes
-  // with no new inside evidence. A manual check_out still closes immediately.
+  // with no new inside evidence.
+  // A check_out inside the continue window still ends at the check-out time.
+  // A later check_out ends at the last inside sample or enter, so a midnight
+  // bookkeeping check_out cannot stretch the visit. A check_in with no sample
+  // or enter is a declared span and still ends at the check-out time.
   let pendingExit: number | null = null;
+  let sawMeasuredInside = false;
 
   const flushPendingExit = () => {
     if (pendingExit == null) return;
@@ -484,9 +696,14 @@ export function computeVisits(args: {
     closeOpen(atExit);
   };
 
+  const noteMeasured = (event: PresenceEventInput) => {
+    if (event.type === "sample" || event.type === "enter") sawMeasuredInside = true;
+  };
+
   const closeOpen = (endMs: number, markOpen = false) => {
     const snapshot = openSnapshot ?? undefined;
     openSnapshot = null;
+    sawMeasuredInside = false;
     if (openStart == null || lastGood == null) {
       openStart = null;
       lastGood = null;
@@ -521,18 +738,16 @@ export function computeVisits(args: {
     const segments = trimAroundAdmin(openStart, end, adminRanges);
     for (const seg of segments) {
       if (coveredByExclusion(seg.start, seg.end, exclusions)) continue;
-      const daySegs = splitAtLocalMidnights(seg.start, seg.end, rules.timezone);
-      for (const ds of daySegs) {
-        autoVisits.push({
-          startAt: new Date(ds.startMs).toISOString(),
-          endAt: new Date(ds.endMs).toISOString(),
-          source: openSource,
-          hours: hoursBetween(ds.startMs, ds.endMs),
-          officeLocationId: openOfficeId,
-          pointsAwarded: snapshot,
-          open: markOpen && ds.endMs === end ? true : undefined,
-        });
-      }
+      // Whole visit. It is cleaned first, then split at local midnight.
+      autoVisits.push({
+        startAt: new Date(seg.start).toISOString(),
+        endAt: new Date(seg.end).toISOString(),
+        source: openSource,
+        hours: hoursBetween(seg.start, seg.end),
+        officeLocationId: openOfficeId,
+        pointsAwarded: snapshot,
+        open: markOpen && seg.end === end ? true : undefined,
+      });
     }
     openStart = null;
     lastGood = null;
@@ -545,7 +760,12 @@ export function computeVisits(args: {
 
     if (event.type === "check_out") {
       pendingExit = null;
-      closeOpen(at);
+      const lastInside = lastGood;
+      if (sawMeasuredInside && openStart != null && lastInside != null && at - lastInside > continueMs) {
+        closeOpen(lastInside);
+      } else {
+        closeOpen(at);
+      }
       continue;
     }
     if (event.type === "exit") {
@@ -563,7 +783,7 @@ export function computeVisits(args: {
     const inside =
       event.type === "check_in" ||
       event.type === "enter" ||
-      event.officeLocationId != null ||
+      officeIdCountsAsInside(event, offices) ||
       matched != null ||
       (office != null && isInsideOffice(event, office, rules));
 
@@ -590,6 +810,7 @@ export function computeVisits(args: {
       openSource = event.type === "check_in" ? "manual" : "auto";
       openOfficeId = event.officeLocationId ?? matched?.id ?? office?.id ?? null;
       addSnapshot(event);
+      noteMeasured(event);
       continue;
     }
 
@@ -600,6 +821,7 @@ export function computeVisits(args: {
       openSource = event.type === "check_in" ? "manual" : "auto";
       openOfficeId = event.officeLocationId ?? matched?.id ?? office?.id ?? null;
       addSnapshot(event);
+      noteMeasured(event);
       continue;
     }
 
@@ -611,12 +833,14 @@ export function computeVisits(args: {
       openSource = event.type === "check_in" ? "manual" : "auto";
       openOfficeId = evOffice;
       addSnapshot(event);
+      noteMeasured(event);
       continue;
     }
 
     lastGood = at;
     if (evOffice) openOfficeId = evOffice;
     addSnapshot(event);
+    noteMeasured(event);
   }
 
   const now = args.now ?? Date.now();
@@ -628,7 +852,33 @@ export function computeVisits(args: {
     else closeOpen(lastGood);
   }
 
-  const visits = [...adminComputed, ...autoVisits]
+  // Clean short visits on whole visits, then split what is left at local midnight.
+  const clean = cleanShortVisits([...adminComputed, ...autoVisits], {
+    minVisitMinutes: rules.minVisitMinutes ?? 0,
+    mergeWindowMinutes: rules.mergeWindowMinutes ?? 0,
+    timezone: rules.timezone,
+  });
+  const cleanedAuto: ComputedVisit[] = [];
+  for (const visit of clean.visits) {
+    if (visit.source === "admin") continue;
+    const start = toMs(visit.startAt);
+    const end = toMs(visit.endAt);
+    if (end <= start) {
+      cleanedAuto.push(visit);
+      continue;
+    }
+    for (const ds of splitAtLocalMidnights(start, end, rules.timezone)) {
+      cleanedAuto.push({
+        ...visit,
+        startAt: new Date(ds.startMs).toISOString(),
+        endAt: new Date(ds.endMs).toISOString(),
+        hours: hoursBetween(ds.startMs, ds.endMs),
+        open: visit.open === true && ds.endMs === end ? true : undefined,
+      });
+    }
+  }
+
+  const visits = [...adminComputed, ...cleanedAuto]
     .flatMap((visit) => trimVisitAroundExclusions(visit, exclusions))
     .sort(
     (a, b) => toMs(a.startAt) - toMs(b.startAt),
@@ -656,6 +906,7 @@ export function computeVisits(args: {
 
   return {
     visits,
+    cleaned: clean.cleaned,
     totalHours,
     dayMet: totalHours + 1e-9 >= rules.dayHours,
     dayKeysVisited,
@@ -818,4 +1069,7 @@ export const DEFAULT_RULES: PresenceRules = {
   appVersionCode: 0,
   appVersionName: "",
   appApkUrl: null,
+  minVisitMinutes: DEFAULT_MIN_VISIT_MINUTES,
+  mergeWindowMinutes: DEFAULT_MERGE_WINDOW_MINUTES,
+  adminSelfMode: "auto",
 };

@@ -7,8 +7,11 @@ import com.pwc.officepresence.notify.CorrectionDecisions
 import com.pwc.officepresence.notify.ExceptionNotices
 import com.pwc.officepresence.notify.Notifier
 import com.pwc.officepresence.notify.FcmTokenSync
+import com.pwc.officepresence.presence.ExitDebounce
 import com.pwc.officepresence.presence.GeofenceHelper
+import com.pwc.officepresence.presence.PresenceEventInput
 import com.pwc.officepresence.presence.PresenceService
+import com.pwc.officepresence.presence.UploadQueueFilter
 import com.pwc.officepresence.presence.VisitCalculator
 import org.json.JSONObject
 import java.time.Instant
@@ -50,6 +53,7 @@ class PresenceRepository(private val context: Context) {
         val hadToken = !prefs.token.isNullOrBlank()
         prefs.pendingSignInMessage = message
         prefs.clearSession()
+        ExitDebounce.cancel(context)
         PresenceService.stop(context)
         com.pwc.officepresence.notify.AppUpdateWorker.cancel(context)
         if (hadToken) {
@@ -93,10 +97,11 @@ class PresenceRepository(private val context: Context) {
         simulated: Boolean = false,
         officeId: String? = null,
         mock: Boolean = false,
+        recordedAtIso: String? = null,
     ) {
         log.add(
             type = type,
-            recordedAtIso = Instant.now().toString(),
+            recordedAtIso = recordedAtIso ?: Instant.now().toString(),
             lat = lat,
             lng = lng,
             accuracy = accuracy,
@@ -113,6 +118,7 @@ class PresenceRepository(private val context: Context) {
     }
 
     fun stopTracking() {
+        ExitDebounce.cancel(context)
         PresenceService.stop(context)
         GeofenceHelper.clear(context)
     }
@@ -161,9 +167,14 @@ class PresenceRepository(private val context: Context) {
     /** Returns null on success, else an error message. */
     private fun uploadQueue(client: ApiClient): String? {
         repeat(5) {
-            val batch = log.pendingBatch()
+            val pending = log.pendingStored()
+            if (pending.isEmpty()) return null
+            val prepared = prepareUpload(pending)
+            if (prepared.dropIds.isNotEmpty()) log.markUploaded(prepared.dropIds)
+            if (prepared.sendIds.isEmpty()) return null
+            val batch = log.ingestArray(pending.filter { it.id in prepared.sendIds.toSet() })
             if (batch.length() == 0) return null
-            val ids = (0 until batch.length()).map { batch.getJSONObject(it).getString("clientEventId") }
+            val ids = prepared.sendIds
             val res = client.ingest(batch, prefs.deviceName)
             if (!res.ok()) {
                 if (res.optInt("_httpStatus", 0) == 403 && res.optString("error") == CONSENT_REQUIRED) {
@@ -375,6 +386,13 @@ class PresenceRepository(private val context: Context) {
             prefs.timezone = p.optString("timezone", prefs.timezone)
             prefs.sampleIntervalMinutes = p.optInt("sampleIntervalMinutes", prefs.sampleIntervalMinutes)
             prefs.fenceRadius = p.optDouble("fenceRadiusMeters", prefs.fenceRadius.toDouble()).toFloat()
+            // Older servers omit these. Keep the stored defaults (5 and 15).
+            if (p.has("minVisitMinutes")) {
+                prefs.minVisitMinutes = p.optInt("minVisitMinutes", prefs.minVisitMinutes).coerceIn(1, 30)
+            }
+            if (p.has("mergeWindowMinutes")) {
+                prefs.mergeWindowMinutes = p.optInt("mergeWindowMinutes", prefs.mergeWindowMinutes).coerceIn(0, 120)
+            }
             prefs.correctionRequiresApproval = p.optBoolean("correctionRequiresApproval", false)
             prefs.correctionAutoApproveLimit = p.optInt("correctionAutoApproveLimit", 4)
             prefs.correctionRequireSync = p.optBoolean("correctionRequireSync", true)
@@ -494,7 +512,53 @@ class PresenceRepository(private val context: Context) {
         private const val TWENTY_FOUR_H_MS = 24L * 60L * 60L * 1000L
         private const val SYNC_COOLDOWN_MS = 5L * 60L * 1000L
         private const val PEERS_FRESH_MS = 15L * 60L * 1000L
+        private const val UPLOAD_HISTORY_MS = 48L * 60L * 60L * 1000L
     }
+
+    private data class PreparedUpload(val sendIds: List<String>, val dropIds: List<String>)
+
+    /**
+     * Compute visits from the queue plus recent history, then drop left-out boundary
+     * events and the exit/enter pair between merged visits. Samples stay.
+     * Events of an open visit still under the minimum are held back.
+     */
+    private fun prepareUpload(pending: List<StoredEvent>): PreparedUpload {
+        val now = System.currentTimeMillis()
+        val since = Instant.ofEpochMilli(now - UPLOAD_HISTORY_MS).toString()
+        val history = log.recentSince(since).map { it.toInput() }
+        val rules = prefs.rules()
+        val computed = VisitCalculator.compute(
+            rules,
+            history,
+            offices = prefs.offices().map { it.toFence() },
+            now = now,
+        )
+        val parsed = mutableListOf<UploadQueueFilter.Event>()
+        val unparsedIds = mutableListOf<String>()
+        for (event in pending) {
+            val at = runCatching { Instant.parse(event.recordedAtIso).toEpochMilli() }.getOrNull()
+            if (at == null) unparsedIds += event.id
+            else parsed += UploadQueueFilter.Event(event.id, event.type, at, event.officeId)
+        }
+        val decision = UploadQueueFilter.decide(
+            parsed,
+            computed.shortVisitClean,
+            now,
+            rules.minVisitMinutes,
+            rules.mergeWindowMinutes,
+        )
+        return PreparedUpload(unparsedIds + decision.sendIds, decision.dropIds)
+    }
+
+    private fun StoredEvent.toInput() = PresenceEventInput(
+        type = type,
+        at = recordedAtIso,
+        lat = lat,
+        lng = lng,
+        accuracyMeters = accuracy,
+        simulated = simulated,
+        officeLocationId = officeId,
+    )
 
     fun applyPrefs(p: JSONObject) {
         val combined = p.optBoolean("notifyOfficeDetected", true)

@@ -167,6 +167,9 @@ class ApiClient(private val baseUrl: String, private val tokenProvider: () -> St
 
     fun submitCorrection(body: JSONObject): JSONObject = send("POST", "/api/me/corrections", body)
 
+    /** Multi-visit preview. Body is { day, requested: { visits } }. Nothing is saved. */
+    fun previewCorrection(body: JSONObject): JSONObject = send("POST", "/api/me/corrections/preview", body)
+
     fun previewCorrection(
         day: String,
         officeId: String? = null,

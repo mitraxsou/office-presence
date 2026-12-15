@@ -126,7 +126,7 @@ export default function AdminReportsClient({
     <div>
       <div className="op-whead">
         <h1>Reports</h1>
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <div className="op-filters" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 0 }}>
           <div className="op-seg" role="group" aria-label="Month">
             <button type="button" onClick={() => setMonth((m) => shiftMonth(m, -1))} aria-label="Previous month">
               ‹
@@ -232,26 +232,26 @@ export default function AdminReportsClient({
                 const toGo = Math.max(0, pointsTarget - u.monthPoints);
                 return (
                   <tr key={u.id}>
-                    <td className="person-name">{u.name ?? u.email}</td>
-                    <td>{u.officeName ?? "-"}</td>
-                    <td className="r">{u.monthVisitDays}</td>
-                    <td>
+                    <td className="person-name" data-label="Person">{u.name ?? u.email}</td>
+                    <td data-label="Office">{u.officeName ?? "-"}</td>
+                    <td className="r" data-label="Visits">{u.monthVisitDays}</td>
+                    <td data-label="Points">
                       <MiniDays current={u.monthPoints} target={pointsTarget} />
                     </td>
-                    <td>
+                    <td data-label="Month">
                       {met ? (
                         <span className="op-badge goal">Goal met</span>
                       ) : (
                         <span className="muted">{toGo} to go</span>
                       )}
                     </td>
-                    <td className="r" title={u.exceptionPoints ? `${u.exceptionPoints} points` : undefined}>
+                    <td className="r" data-label="HR exception days" title={u.exceptionPoints ? `${u.exceptionPoints} points` : undefined}>
                       {u.exceptionDays ?? 0}
                     </td>
-                    <td className="r muted">{u.leaveDays ?? 0}</td>
-                    <td className="r muted">{u.holidays ?? 0}</td>
-                    <td className="r muted">{Math.round(u.hoursToday)} h</td>
-                    <td className="r">
+                    <td className="r muted" data-label="Leave">{u.leaveDays ?? 0}</td>
+                    <td className="r muted" data-label="Holidays">{u.holidays ?? 0}</td>
+                    <td className="r muted" data-label="Hours">{Math.round(u.hoursToday)} h</td>
+                    <td className="r" data-label="">
                       <a className="btn btn-secondary btn-sm" href={`/admin/people/${u.id}`}>
                         View visits
                       </a>

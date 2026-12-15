@@ -83,14 +83,23 @@ export async function assertNoPendingCorrection(userId: string, dayKey: string) 
   return { ok: true as const };
 }
 
+/** Active admins other than the caller. */
+export async function countOtherActiveAdmins(userId: string): Promise<number> {
+  return prisma.user.count({
+    where: { role: "admin", deactivatedAt: null, id: { not: userId } },
+  });
+}
+
 export async function judgeCorrection(userId: string, role: string, dayKey: string): Promise<ClassifyResult> {
   const policy = await getPolicy();
   const month = dayKey.slice(0, 7);
-  const [autoApprovedThisMonth, user] = await Promise.all([
+  const isAdminSelf = role === "admin";
+  const [autoApprovedThisMonth, user, otherAdmins] = await Promise.all([
     prisma.visitCorrectionRequest.count({
       where: { userId, autoApproved: true, dayKey: { startsWith: `${month}-` } },
     }),
     prisma.user.findUnique({ where: { id: userId }, select: { timezone: true } }),
+    isAdminSelf ? countOtherActiveAdmins(userId) : Promise.resolve(0),
   ]);
   const tz = user?.timezone || policy.timezone;
   const bounds = localDayBounds(dayKey, tz);
@@ -103,7 +112,9 @@ export async function judgeCorrection(userId: string, role: string, dayKey: stri
   });
   return classifyCorrection({
     requiresApproval: policy.correctionRequiresApproval === true,
-    isAdminSelf: role === "admin",
+    isAdminSelf,
+    adminSelfMode: policy.adminSelfMode === "another_admin" ? "another_admin" : "auto",
+    otherActiveAdminExists: otherAdmins > 0,
     autoApprovedThisMonth,
     limit: policy.correctionAutoApproveLimit ?? 4,
     requireSync: policy.correctionRequireSync !== false,

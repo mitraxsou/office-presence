@@ -18,6 +18,7 @@ vi.mock("@/lib/db", () => ({
       }),
       findMany: mocks.findMany,
     },
+    visitExclusion: { findMany: vi.fn(async () => []) },
   },
 }));
 

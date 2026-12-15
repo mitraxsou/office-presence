@@ -61,62 +61,77 @@ enum CorrectionIssue {
 }
 
 model User {
-  id                      String                   @id @default(cuid())
-  email                   String                   @unique
-  name                    String?
-  firstName               String?
-  lastName                String?
-  preferredName           String?
-  /** first_last | preferred_last | preferred_only */
-  colleagueDisplayMode    String                   @default("first_last")
-  homeOfficeId            String?
-  role                    Role                     @default(user)
-  timezone                String                   @default("Asia/Kolkata")
-  developerMode           Boolean                  @default(false)
-  sharePresenceWithPeers  Boolean                  @default(false)
-  sharePresenceConsentAt  DateTime?
-  /** Tracking consent (privacy notice version accepted). Separate from colleague sharing. */
-  privacyConsentVersion   String?
-  privacyConsentAt        DateTime?
-  /** HR role: may open /admin/exceptions only. Admins can always grant. */
-  canGrantExceptions      Boolean                  @default(false)
-  /** Direct manager. Managers see attendance for direct reports and for teams they lead. */
-  managerId               String?
-  teamId                  String?
-  /** Demo / test accounts. Keep in sync with isTestAccount. */
-  isDummy                 Boolean                  @default(false)
-  /** Alias of isDummy for the Users admin UI. */
-  isTestAccount           Boolean                  @default(false)
-  deactivatedAt           DateTime?
-  /** bcrypt hash; null means password sign-in is not set up yet. */
-  passwordHash            String?
-  createdAt               DateTime                 @default(now())
-  updatedAt               DateTime                 @updatedAt
-  homeOffice              OfficeLocation?          @relation("UserHomeOffice", fields: [homeOfficeId], references: [id], onDelete: SetNull)
-  otpCodes                OtpCode[]
-  deviceTokens            DeviceToken[]
-  events                  PresenceEvent[]
-  visits                  Visit[]
-  exclusions              VisitExclusion[]
-  status                  CurrentStatus?
-  alerts                  PendingAlert[]
-  auditLogs               AuditLog[]               @relation("AuditActor")
-  notificationPrefs       UserNotificationPrefs?
-  officeAliases           UserOfficeAlias[]
-  correctionRequests      VisitCorrectionRequest[] @relation("CorrectionRequester")
-  correctionReviews       VisitCorrectionRequest[] @relation("CorrectionReviewer")
-  officesCreated          OfficeLocation[]         @relation("OfficeCreator")
-  officesApproved         OfficeLocation[]         @relation("OfficeApprover")
-  viewAsAsAdmin           ViewAsSession[]          @relation("ViewAsAdmin")
-  viewAsAsTarget          ViewAsSession[]          @relation("ViewAsTarget")
-  deviceApiActivity       DeviceApiActivity[]
-  leaveDays               LeaveDay[]
-  presenceExceptions      PresenceException[]
-  presenceExceptionDays   PresenceExceptionDay[]
-  manager                 User?                    @relation("UserManager", fields: [managerId], references: [id], onDelete: SetNull)
-  reports                 User[]                   @relation("UserManager")
-  team                    Team?                    @relation("TeamMembers", fields: [teamId], references: [id], onDelete: SetNull)
-  teamsLed                Team[]                   @relation("TeamLead")
+  id                     String                   @id @default(cuid())
+  email                  String                   @unique
+  name                   String?
+  firstName              String?
+  lastName               String?
+  preferredName          String?
+  /**
+   * first_last | preferred_last | preferred_only
+   */
+  colleagueDisplayMode   String                   @default("first_last")
+  homeOfficeId           String?
+  role                   Role                     @default(user)
+  timezone               String                   @default("Asia/Kolkata")
+  developerMode          Boolean                  @default(false)
+  sharePresenceWithPeers Boolean                  @default(false)
+  sharePresenceConsentAt DateTime?
+  /**
+   * Tracking consent (privacy notice version accepted). Separate from colleague sharing.
+   */
+  privacyConsentVersion  String?
+  privacyConsentAt       DateTime?
+  /**
+   * HR role: may open /admin/exceptions only. Admins can always grant.
+   */
+  canGrantExceptions     Boolean                  @default(false)
+  /**
+   * Direct manager. Managers see attendance for direct reports and for teams they lead.
+   */
+  managerId              String?
+  teamId                 String?
+  /**
+   * Demo / test accounts. Keep in sync with isTestAccount.
+   */
+  isDummy                Boolean                  @default(false)
+  /**
+   * Alias of isDummy for the Users admin UI.
+   */
+  isTestAccount          Boolean                  @default(false)
+  deactivatedAt          DateTime?
+  /**
+   * bcrypt hash; null means password sign-in is not set up yet.
+   */
+  passwordHash           String?
+  createdAt              DateTime                 @default(now())
+  updatedAt              DateTime                 @updatedAt
+  homeOffice             OfficeLocation?          @relation("UserHomeOffice", fields: [homeOfficeId], references: [id], onDelete: SetNull)
+  otpCodes               OtpCode[]
+  deviceTokens           DeviceToken[]
+  events                 PresenceEvent[]
+  visits                 Visit[]
+  exclusions             VisitExclusion[]
+  cleanedVisits          CleanedVisit[]
+  status                 CurrentStatus?
+  alerts                 PendingAlert[]
+  auditLogs              AuditLog[]               @relation("AuditActor")
+  notificationPrefs      UserNotificationPrefs?
+  officeAliases          UserOfficeAlias[]
+  correctionRequests     VisitCorrectionRequest[] @relation("CorrectionRequester")
+  correctionReviews      VisitCorrectionRequest[] @relation("CorrectionReviewer")
+  officesCreated         OfficeLocation[]         @relation("OfficeCreator")
+  officesApproved        OfficeLocation[]         @relation("OfficeApprover")
+  viewAsAsAdmin          ViewAsSession[]          @relation("ViewAsAdmin")
+  viewAsAsTarget         ViewAsSession[]          @relation("ViewAsTarget")
+  deviceApiActivity      DeviceApiActivity[]
+  leaveDays              LeaveDay[]
+  presenceExceptions     PresenceException[]
+  presenceExceptionDays  PresenceExceptionDay[]
+  manager                User?                    @relation("UserManager", fields: [managerId], references: [id], onDelete: SetNull)
+  reports                User[]                   @relation("UserManager")
+  team                   Team?                    @relation("TeamMembers", fields: [teamId], references: [id], onDelete: SetNull)
+  teamsLed               Team[]                   @relation("TeamLead")
 
   @@index([homeOfficeId])
   @@index([deactivatedAt])
@@ -124,7 +139,9 @@ model User {
   @@index([teamId])
 }
 
-/** Grouping label for filters. The lead sees members' attendance like a manager. */
+/**
+ * Grouping label for filters. The lead sees members' attendance like a manager.
+ */
 model Team {
   id         String   @id @default(cuid())
   name       String   @unique
@@ -140,7 +157,9 @@ model ViewAsSession {
   id           String    @id @default(cuid())
   adminId      String
   targetUserId String
-  /** readonly | full */
+  /**
+   * readonly | full
+   */
   mode         String
   startedAt    DateTime  @default(now())
   endedAt      DateTime?
@@ -167,7 +186,9 @@ model OtpCode {
   @@index([email, createdAt])
 }
 
-/** Sign-in throttle counters. Postgres so limits hold across serverless instances. */
+/**
+ * Sign-in throttle counters. Postgres so limits hold across serverless instances.
+ */
 model AuthThrottle {
   key         String    @id
   count       Int       @default(0)
@@ -177,31 +198,37 @@ model AuthThrottle {
 }
 
 model DeviceToken {
-  id          String             @id @default(cuid())
-  userId      String
-  tokenHash   String
-  tokenPrefix String
-  installId   String?
-  label       String?
-  platform    String             @default("android")
-  /** Firebase Cloud Messaging registration token for remote force-logout. */
-  fcmToken    String?
+  id                        String              @id @default(cuid())
+  userId                    String
+  tokenHash                 String
+  tokenPrefix               String
+  installId                 String?
+  label                     String?
+  platform                  String              @default("android")
+  /**
+   * Firebase Cloud Messaging registration token for remote force-logout.
+   */
+  fcmToken                  String?
   appVersionCode            Int?
   updateNotifiedVersionCode Int?
-  /** Policy-timezone day (YYYY-MM-DD) of the last daily update reminder. */
+  /**
+   * Policy-timezone day (YYYY-MM-DD) of the last daily update reminder.
+   */
   updateRemindedOn          String?
-  lastSeenAt  DateTime?
-  revokedAt   DateTime?
-  createdAt   DateTime           @default(now())
-  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  events      PresenceEvent[]
-  apiActivity DeviceApiActivity[]
+  lastSeenAt                DateTime?
+  revokedAt                 DateTime?
+  createdAt                 DateTime            @default(now())
+  user                      User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  events                    PresenceEvent[]
+  apiActivity               DeviceApiActivity[]
 
   @@index([tokenPrefix])
   @@index([userId])
 }
 
-/** Significant per-device API calls for admin Hobby diagnostics. Pruned after 14 days. */
+/**
+ * Significant per-device API calls for admin Hobby diagnostics. Pruned after 14 days.
+ */
 model DeviceApiActivity {
   id            String       @id @default(cuid())
   userId        String
@@ -220,40 +247,70 @@ model DeviceApiActivity {
 }
 
 model Policy {
-  id                    Int      @id @default(1)
-  gapMinutes            Int      @default(15)
-  dayHours              Float    @default(5)
-  monthlyDaysTarget     Int      @default(8)
-  monthlyPointsTarget   Int      @default(8)
-  timezone              String   @default("Asia/Kolkata")
-  fenceRadiusMeters     Float    @default(100)
-  sampleIntervalMinutes      Int      @default(5)
-  correctionWindowDays       Int      @default(5)
-  correctionRequiresApproval Boolean  @default(false)
-  correctionAutoApproveLimit Int      @default(4)
-  correctionRequireSync      Boolean  @default(true)
-  correctionDailyDigest      Boolean  @default(true)
-  correctionDigestDay        String   @default("")
-  appVersionCode             Int      @default(0)
-  appVersionName             String   @default("")
-  appApkUrl                  String?
-  /** Store mock GPS events from real accounts untrusted. Test and dummy accounts always count. */
-  rejectMockLocations        Boolean  @default(true)
-  /** Coordinates and Wi-Fi on presence events are cleared after this many days. Office and points stay. */
-  rawLocationRetentionDays   Int      @default(90)
-  privacyNoticeVersion       String   @default("1")
-  /** Ingest refuses events until the user accepts privacyNoticeVersion. Turn on after most phones run 2.1.0. */
-  requireConsent             Boolean  @default(false)
-  /** Employees may mark their own leave days (records only). */
-  allowSelfLeave                Boolean  @default(true)
-  /** HR exceptions may be granted into a month whose correction window has closed. */
-  allowExceptionsInClosedMonths Boolean  @default(true)
-  /** Managers may approve or not approve pending corrections for people in their scope. */
-  managersDecideCorrections     Boolean  @default(false)
-  updatedAt                  DateTime @updatedAt
+  id                            Int       @id @default(1)
+  gapMinutes                    Int       @default(15)
+  dayHours                      Float     @default(5)
+  monthlyDaysTarget             Int       @default(8)
+  monthlyPointsTarget           Int       @default(8)
+  timezone                      String    @default("Asia/Kolkata")
+  fenceRadiusMeters             Float     @default(100)
+  sampleIntervalMinutes         Int       @default(5)
+  correctionWindowDays          Int       @default(5)
+  correctionRequiresApproval    Boolean   @default(false)
+  correctionAutoApproveLimit    Int       @default(4)
+  correctionRequireSync         Boolean   @default(true)
+  correctionDailyDigest         Boolean   @default(true)
+  correctionDigestDay           String    @default("")
+  appVersionCode                Int       @default(0)
+  appVersionName                String    @default("")
+  appApkUrl                     String?
+  /**
+   * Store mock GPS events from real accounts untrusted. Test and dummy accounts always count.
+   */
+  rejectMockLocations           Boolean   @default(true)
+  /**
+   * Coordinates and Wi-Fi on presence events are cleared after this many days. Office and points stay.
+   */
+  rawLocationRetentionDays      Int       @default(90)
+  privacyNoticeVersion          String    @default("1")
+  /**
+   * Ingest refuses events until the user accepts privacyNoticeVersion. Turn on after most phones run 2.1.0.
+   */
+  requireConsent                Boolean   @default(false)
+  /**
+   * Employees may mark their own leave days (records only).
+   */
+  allowSelfLeave                Boolean   @default(true)
+  /**
+   * HR exceptions may be granted into a month whose correction window has closed.
+   */
+  allowExceptionsInClosedMonths Boolean   @default(true)
+  /**
+   * Managers may approve or not approve pending corrections for people in their scope.
+   */
+  managersDecideCorrections     Boolean   @default(false)
+  /**
+   * Visits shorter than this many minutes are merged into a nearby visit at the same office, or left out.
+   */
+  minVisitMinutes               Int       @default(5)
+  /**
+   * A short visit joins a same-office visit that starts or ends within this many minutes.
+   */
+  mergeWindowMinutes            Int       @default(15)
+  /**
+   * auto | another_admin. Server only. Never sent to the phone.
+   */
+  adminSelfMode                 String    @default("auto")
+  /**
+   * When the one-time short-visit clean-up job last finished.
+   */
+  shortVisitCleanupAt           DateTime?
+  updatedAt                     DateTime  @updatedAt
 }
 
-/** Public holiday. Records only: never changes points or the target. officeLocationId null applies to every office. */
+/**
+ * Public holiday. Records only: never changes points or the target. officeLocationId null applies to every office.
+ */
 model Holiday {
   id               String   @id @default(cuid())
   dayKey           String
@@ -266,15 +323,21 @@ model Holiday {
   @@index([dayKey])
 }
 
-/** Leave or other duty. Records only: never changes points or the target. */
+/**
+ * Leave or other duty. Records only: never changes points or the target.
+ */
 model LeaveDay {
   id          String   @id @default(cuid())
   userId      String
   dayKey      String
-  /** leave | other_duty */
+  /**
+   * leave | other_duty
+   */
   kind        String
   note        String?
-  /** self | admin */
+  /**
+   * self | admin
+   */
   source      String
   createdById String?
   createdAt   DateTime @default(now())
@@ -284,17 +347,25 @@ model LeaveDay {
   @@unique([userId, dayKey])
 }
 
-/** HR exception grant. Applied immediately; revoked, never deleted. */
+/**
+ * HR exception grant. Applied immediately; revoked, never deleted.
+ */
 model PresenceException {
   id               String                 @id @default(cuid())
   userId           String
-  /** days | month */
+  /**
+   * days | month
+   */
   kind             String
   startDay         String
   endDay           String
-  /** Home office the points were copied from. */
+  /**
+   * Home office the points were copied from.
+   */
   officeLocationId String
-  /** Copied from the office when granted. Later office edits do not change it. */
+  /**
+   * Copied from the office when granted. Later office edits do not change it.
+   */
   pointsPerDay     Int
   reason           String
   reference        String?
@@ -310,7 +381,9 @@ model PresenceException {
   @@index([userId, startDay])
 }
 
-/** One covered working day of an exception, expanded and stored at grant time. */
+/**
+ * One covered working day of an exception, expanded and stored at grant time.
+ */
 model PresenceExceptionDay {
   id          String            @id @default(cuid())
   exceptionId String
@@ -333,7 +406,9 @@ model OfficeLocation {
   pointsPerVisitDay Int               @default(1)
   addressLabel      String?
   status            OfficeStatus      @default(active)
-  /** Set when an admin deletes the office from the list. Status stays inactive so past points remain. Null means it is still listed. */
+  /**
+   * Set when an admin deletes the office from the list. Status stays inactive so past points remain. Null means it is still listed.
+   */
   deletedAt         DateTime?
   createdByUserId   String?
   approvedByAdminId String?
@@ -364,34 +439,44 @@ model UserOfficeAlias {
 }
 
 model UserNotificationPrefs {
-  userId                     String   @id
-  /** Legacy: true if either enter or leave is on. Prefer notifyOfficeEnter / notifyOfficeLeave. */
-  notifyOfficeDetected       Boolean  @default(true)
-  notifyOfficeEnter          Boolean  @default(true)
-  notifyOfficeLeave          Boolean  @default(true)
-  notifyGoalMet              Boolean  @default(true)
-  notifyDailySummary         Boolean  @default(true)
-  notifyCorrections          Boolean  @default(true)
-  notifyTrackingProblems     Boolean  @default(true)
-  /** "22:00" style local time; null means quiet hours off. */
-  quietHoursStart            String?
-  quietHoursEnd              String?
-  /** all, weekdays, or custom. Custom uses quietHoursCustomDays. */
-  quietHoursDays             String   @default("all")
-  /** Comma-separated weekday numbers, Monday = 1 through Sunday = 7. */
-  quietHoursCustomDays       String   @default("1,2,3,4,5")
-  quietAlertTracking         Boolean  @default(true)
-  quietAlertCorrections      Boolean  @default(false)
-  /** Legacy single tone; kept as fallback when a per-kind tone is unset. */
-  notificationToneId         String   @default("default")
-  toneEnterId                String   @default("chime")
-  toneLeaveId                String   @default("soft")
-  toneGoalId                 String   @default("pulse")
-  toneSummaryId              String   @default("default")
-  launchSoundEnabled         Boolean  @default(true)
-  launchSoundId              String   @default("default")
-  updatedAt                  DateTime @updatedAt
-  user                       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId                 String   @id
+  /**
+   * Legacy: true if either enter or leave is on. Prefer notifyOfficeEnter / notifyOfficeLeave.
+   */
+  notifyOfficeDetected   Boolean  @default(true)
+  notifyOfficeEnter      Boolean  @default(true)
+  notifyOfficeLeave      Boolean  @default(true)
+  notifyGoalMet          Boolean  @default(true)
+  notifyDailySummary     Boolean  @default(true)
+  notifyCorrections      Boolean  @default(true)
+  notifyTrackingProblems Boolean  @default(true)
+  /**
+   * "22:00" style local time; null means quiet hours off.
+   */
+  quietHoursStart        String?
+  quietHoursEnd          String?
+  /**
+   * all, weekdays, or custom. Custom uses quietHoursCustomDays.
+   */
+  quietHoursDays         String   @default("all")
+  /**
+   * Comma-separated weekday numbers, Monday = 1 through Sunday = 7.
+   */
+  quietHoursCustomDays   String   @default("1,2,3,4,5")
+  quietAlertTracking     Boolean  @default(true)
+  quietAlertCorrections  Boolean  @default(false)
+  /**
+   * Legacy single tone; kept as fallback when a per-kind tone is unset.
+   */
+  notificationToneId     String   @default("default")
+  toneEnterId            String   @default("chime")
+  toneLeaveId            String   @default("soft")
+  toneGoalId             String   @default("pulse")
+  toneSummaryId          String   @default("default")
+  launchSoundEnabled     Boolean  @default(true)
+  launchSoundId          String   @default("default")
+  updatedAt              DateTime @updatedAt
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model PresenceEvent {
@@ -405,17 +490,25 @@ model PresenceEvent {
   wifiSsid         String?
   wifiBssid        String?
   simulated        Boolean         @default(false)
-  /** The phone reported a mock location provider (app 2.1.0 and later). */
+  /**
+   * The phone reported a mock location provider (app 2.1.0 and later).
+   */
   mockLocation     Boolean         @default(false)
   clientEventId    String?
   deviceTokenId    String?
   deviceName       String?
   officeLocationId String?
-  /** Office points copied when the event was matched. Later office edits do not change it. */
+  /**
+   * Office points copied when the event was matched. Later office edits do not change it.
+   */
   pointsAtMatch    Int?
-  /** Set at ingest. Untrusted events are kept for review but never counted. */
+  /**
+   * Set at ingest. Untrusted events are kept for review but never counted.
+   */
   trusted          Boolean         @default(true)
-  /** future, too_old, no_location, outside_office, unverified_check_in, client_office_mismatch */
+  /**
+   * future, too_old, no_location, outside_office, unverified_check_in, client_office_mismatch
+   */
   rejectReason     String?
   createdAt        DateTime        @default(now())
   user             User            @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -427,22 +520,43 @@ model PresenceEvent {
 }
 
 model Visit {
-  id               String          @id @default(cuid())
+  id               String      @id @default(cuid())
   userId           String
   startAt          DateTime
   endAt            DateTime?
-  source           VisitSource     @default(auto)
+  source           VisitSource @default(auto)
   reason           String?
   editedBy         String?
   officeLocationId String?
-  pointsAwarded    Int             @default(0)
+  pointsAwarded    Int         @default(0)
   correctionId     String?
-  createdAt        DateTime        @default(now())
-  updatedAt        DateTime        @updatedAt
-  user             User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+  user             User        @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, startAt])
   @@index([correctionId])
+}
+
+/**
+ * A short auto visit that was merged or left out. Rewritten per month on each recompute. No coordinates.
+ */
+model CleanedVisit {
+  id                String    @id @default(cuid())
+  userId            String
+  dayKey            String
+  officeLocationId  String?
+  startAt           DateTime
+  endAt             DateTime
+  /**
+   * merged | left_out
+   */
+  action            String
+  mergedIntoStartAt DateTime?
+  createdAt         DateTime  @default(now())
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, dayKey])
 }
 
 model VisitExclusion {
@@ -472,6 +586,10 @@ model VisitCorrectionRequest {
   status           CorrectionStatus @default(pending)
   autoApproved     Boolean          @default(false)
   pendingReason    String?
+  /**
+   * Set at creation when the requester was an admin. Survives a later role change.
+   */
+  ownByAdmin       Boolean          @default(false)
   reviewedById     String?
   reviewedAt       DateTime?
   reviewNote       String?

@@ -13,6 +13,7 @@ import {
   type PresenceEventInput,
   type AdminVisitInput,
   type ExclusionInput,
+  type CleanedEntry,
   type ComputedVisit,
   type DayPointsResult,
 } from "./visit-calculator";
@@ -25,6 +26,22 @@ export function monthKeyInTz(date: Date, timezone: string) {
   return dayKeyInTz(date, timezone).slice(0, 7);
 }
 
+/** Month keys from `from` up to and including `current`, both YYYY-MM. */
+export function monthKeysBetween(from: string, current: string): string[] {
+  const out: string[] = [];
+  let [y, m] = from.split("-").map(Number);
+  const [cy, cm] = current.split("-").map(Number);
+  while (y < cy || (y === cy && m <= cm)) {
+    out.push(`${y}-${String(m).padStart(2, "0")}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+  return out;
+}
+
 export function monthBounds(timezone: string, monthKey?: string) {
   const key = monthKey && /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : monthKeyInTz(new Date(), timezone);
   const [y, m] = key.split("-").map(Number);
@@ -34,8 +51,19 @@ export function monthBounds(timezone: string, monthKey?: string) {
   return { start, end, monthKey: key };
 }
 
+/** A short visit that clean-up merged or left out. No coordinates. */
+export type DayCleanedVisit = {
+  officeName: string | null;
+  startAt: string;
+  endAt: string;
+  minutes: number;
+  action: "merged" | "left_out";
+  reason: string;
+};
+
 export type DayDetail = DayPointsResult & {
   officeName: string | null;
+  cleaned: DayCleanedVisit[];
   intervals: Array<{
     startAt: string;
     endAt: string;
@@ -66,11 +94,15 @@ async function officeNameResolver(userId: string) {
   return (id: string | null | undefined) => (id ? names.get(id) ?? null : null);
 }
 
-async function computeForRange(userId: string, monthKey?: string) {
+async function computeForRange(userId: string, monthKey?: string, opts: { cleanOff?: boolean } = {}) {
   const rules = await getPolicy();
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
   const timezone = user.timezone || rules.timezone;
-  const userRules = { ...rules, timezone };
+  const userRules = {
+    ...rules,
+    timezone,
+    ...(opts.cleanOff ? { minVisitMinutes: 0 } : {}),
+  };
   const { start, end, monthKey: key } = monthBounds(timezone, monthKey);
   const [active, pointRows] = await Promise.all([listActiveOffices(), listPointOffices()]);
   const pointOffices = pointRows.map(toFence);
@@ -141,8 +173,19 @@ function attachDetails(
   visits: ComputedVisit[],
   timezone: string,
   nameOf: (id: string | null | undefined) => string | null,
+  cleaned: CleanedEntry[] = [],
 ): DayDetail[] {
   return days.map((d) => {
+    const dayCleaned = cleaned
+      .filter((x) => dayKeyInTz(new Date(x.startAt), timezone) === d.dayKey)
+      .map((x) => ({
+        officeName: nameOf(x.officeLocationId),
+        startAt: x.startAt,
+        endAt: x.endAt,
+        minutes: x.minutes,
+        action: x.action,
+        reason: x.reason,
+      }));
     const intervals = visits
       .filter((v) => dayKeyInTz(new Date(v.startAt), timezone) === d.dayKey)
       .map((v) => ({
@@ -158,6 +201,7 @@ function attachDetails(
     return {
       ...d,
       officeName: nameOf(d.officeLocationId),
+      cleaned: dayCleaned,
       intervals,
       offices: payload.offices,
       travel_minutes: payload.travel_minutes,
@@ -176,7 +220,7 @@ export async function computeUserMonth(userId: string, monthKey?: string) {
     timezone: c.timezone,
     rules: c.rules,
     summary: summarizeMonth(c.result.days, target),
-    days: attachDetails(c.result.days, c.result.visits, c.timezone, nameOf),
+    days: attachDetails(c.result.days, c.result.visits, c.timezone, nameOf, c.result.cleaned),
   };
 }
 
@@ -197,7 +241,7 @@ export async function monthViewFromRecompute(
     timezone,
     rules: recomputed.rules,
     summary: summarizeMonth(recomputed.dayPoints, target),
-    days: attachDetails(recomputed.dayPoints, recomputed.visits, timezone, nameOf),
+    days: attachDetails(recomputed.dayPoints, recomputed.visits, timezone, nameOf, recomputed.cleaned),
   };
 }
 
@@ -289,21 +333,18 @@ export async function touchStatusFromLatestEvidence(userId: string) {
     officeName,
     lastDeviceName,
     visits: [] as ComputedVisit[],
+    cleaned: [] as CleanedEntry[],
     dayPoints: [] as DayPointsResult[],
     rules,
   };
 }
 
-export async function recomputeUserPresence(userId: string, opts: RecomputeOpts = {}) {
-  const flushAlerts = opts.flushAlerts !== false;
-  const c = await computeForRange(userId);
-  const { rules, user, timezone, events, active, result } = c;
-  const nameOf = await officeNameResolver(userId);
-  const today = dayKeyInTz(new Date(), timezone);
-  const target = rules.monthlyPointsTarget ?? DEFAULT_POINTS_TARGET;
-  const summary = summarizeMonth(result.days, target);
-  const todayRow = result.days.find((d) => d.dayKey === today);
-
+/**
+ * Rewrites the auto and manual visits of the month, and the CleanedVisit rows next to them.
+ * Admin and correction visits are never touched.
+ */
+async function writeMonthVisits(userId: string, c: Awaited<ReturnType<typeof computeForRange>>) {
+  const { result } = c;
   await prisma.visit.deleteMany({
     where: { userId, source: { in: ["auto", "manual"] }, startAt: { gte: c.start, lt: c.end } },
   });
@@ -320,6 +361,64 @@ export async function recomputeUserPresence(userId: string, opts: RecomputeOpts 
       })),
     });
   }
+  await prisma.cleanedVisit.deleteMany({
+    where: { userId, dayKey: { startsWith: `${c.monthKey}-` } },
+  });
+  if (result.cleaned.length) {
+    await prisma.cleanedVisit.createMany({
+      data: result.cleaned.map((x) => ({
+        userId,
+        dayKey: dayKeyInTz(new Date(x.startAt), c.timezone),
+        officeLocationId: x.officeLocationId,
+        startAt: new Date(x.startAt),
+        endAt: new Date(x.endAt),
+        action: x.action,
+        mergedIntoStartAt: x.mergedIntoStartAt ? new Date(x.mergedIntoStartAt) : null,
+      })),
+    });
+  }
+}
+
+export type CleanupMonthResult = {
+  monthKey: string;
+  merged: number;
+  leftOut: number;
+  pointsBefore: number;
+  pointsAfter: number;
+};
+
+/**
+ * One month of the one-time short-visit clean-up. Safe to run again: results come from events.
+ * dryRun computes the counts and writes nothing. The caller skips locked months.
+ */
+export async function cleanupUserMonth(
+  userId: string,
+  monthKey: string,
+  opts: { dryRun?: boolean } = {},
+): Promise<CleanupMonthResult> {
+  const before = await computeForRange(userId, monthKey, { cleanOff: true });
+  const after = await computeForRange(userId, monthKey);
+  if (!opts.dryRun) await writeMonthVisits(userId, after);
+  return {
+    monthKey: after.monthKey,
+    merged: after.result.cleaned.filter((x) => x.action === "merged").length,
+    leftOut: after.result.cleaned.filter((x) => x.action === "left_out").length,
+    pointsBefore: before.result.totalPoints,
+    pointsAfter: after.result.totalPoints,
+  };
+}
+
+export async function recomputeUserPresence(userId: string, opts: RecomputeOpts = {}) {
+  const flushAlerts = opts.flushAlerts !== false;
+  const c = await computeForRange(userId);
+  const { rules, user, timezone, events, active, result } = c;
+  const nameOf = await officeNameResolver(userId);
+  const today = dayKeyInTz(new Date(), timezone);
+  const target = rules.monthlyPointsTarget ?? DEFAULT_POINTS_TARGET;
+  const summary = summarizeMonth(result.days, target);
+  const todayRow = result.days.find((d) => d.dayKey === today);
+
+  await writeMonthVisits(userId, c);
 
   const latest = events[events.length - 1];
   let inOffice = false;
@@ -397,6 +496,7 @@ export async function recomputeUserPresence(userId: string, opts: RecomputeOpts 
     officeName,
     lastDeviceName,
     visits: result.visits,
+    cleaned: result.cleaned,
     dayPoints: result.days,
     rules,
   };

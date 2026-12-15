@@ -784,25 +784,25 @@ export default function UsersClient({
                 const hl = selectedId === u.id;
                 return (
                   <tr key={u.id} className={hl ? "hl" : undefined}>
-                    <td>
+                    <td data-label="Person">
                       <div className="row" style={{ gap: 8, display: "flex", alignItems: "center" }}>
                         <span className="person-name">{label}</span>
                         {u.isTestAccount || u.isDummy ? <span className="op-tag">Test</span> : null}
                       </div>
                       <div className="person-email">{u.email}</div>
                     </td>
-                    <td>{u.role === "admin" ? "Admin" : "Employee"}</td>
-                    <td>{u.homeOffice?.name ?? "Not set"}</td>
-                    <td>
+                    <td data-label="Role">{u.role === "admin" ? "Admin" : "Employee"}</td>
+                    <td data-label="Home office">{u.homeOffice?.name ?? "Not set"}</td>
+                    <td data-label="Status">
                       {u.deactivatedAt ? (
                         <span className="op-badge out">Deactivated</span>
                       ) : (
                         <span className="op-ink2">Active</span>
                       )}
                     </td>
-                    <td className="r tab">{u.phones?.length ?? 0}</td>
-                    <td className="op-ink2">{fmtLastSeen(u.lastSeenAt)}</td>
-                    <td className="r">
+                    <td className="r tab" data-label="Phones">{u.phones?.length ?? 0}</td>
+                    <td className="op-ink2" data-label="Last seen">{fmtLastSeen(u.lastSeenAt)}</td>
+                    <td className="r" data-label="">
                       <div className="row" style={{ gap: 6, display: "flex", justifyContent: "flex-end" }}>
                         {canViewAs(u) ? (
                           <button
@@ -1356,9 +1356,9 @@ function TeamImportModal({ onClose, onImported }: { onClose: () => void; onImpor
                   <tbody>
                     {report.problems.map((p) => (
                       <tr key={`${p.line}-${p.error}`}>
-                        <td className="tab">Line {p.line}</td>
-                        <td>{p.email}</td>
-                        <td>{p.error === "Manager loop" ? "This would make a loop" : p.error}</td>
+                        <td className="tab" data-label="Line">Line {p.line}</td>
+                        <td data-label="Email">{p.email}</td>
+                        <td data-label="Problem">{p.error === "Manager loop" ? "This would make a loop" : p.error}</td>
                       </tr>
                     ))}
                   </tbody>

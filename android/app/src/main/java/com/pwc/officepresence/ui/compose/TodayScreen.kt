@@ -8,13 +8,19 @@ import android.location.Location
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,7 +43,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,7 +89,10 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 /** Foreground fix cadence while Today is on screen. Background sampling keeps the policy interval. */
 private const val LIVE_FIX_MS = 5_000L
@@ -102,14 +113,7 @@ private suspend fun currentFix(ctx: Context): Location? = suspendCancellableCoro
     }
 }
 
-private data class TodayVisitRow(
-    val officeName: String,
-    val timeLabel: String,
-    val durationLabel: String,
-    val stillIn: Boolean,
-)
-
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun TodayScreen(
     repo: PresenceRepository,
@@ -130,7 +134,6 @@ fun TodayScreen(
     val live by LiveStatus.latest.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     var peersIn by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var visitRows by remember { mutableStateOf<List<TodayVisitRow>>(emptyList()) }
     var tick by remember { mutableStateOf(0) }
     var fixing by remember { mutableStateOf(false) }
     var editedToday by remember { mutableStateOf(false) }
@@ -202,18 +205,9 @@ fun TodayScreen(
                     }
                 }
             }
-            val visits = parseTodayVisits(
-                prefs.cachedTodayOfficesJson,
-                s.inOffice,
-                s.officeName,
-                prefs.timezone,
-                prefs.gapMinutes,
-                prefs.sampleIntervalMinutes,
-            )
             main.post {
                 state = s
                 stateAtMs = System.currentTimeMillis()
-                visitRows = visits
                 peersIn = peers
                 loading = false
                 if (pullState.isRefreshing) {
@@ -261,14 +255,6 @@ fun TodayScreen(
                                     if (!s.ok) return@post
                                     state = s
                                     stateAtMs = System.currentTimeMillis()
-                                    visitRows = parseTodayVisits(
-                                        prefs.cachedTodayOfficesJson,
-                                        s.inOffice,
-                                        s.officeName,
-                                        prefs.timezone,
-                                        prefs.gapMinutes,
-                                        prefs.sampleIntervalMinutes,
-                                    )
                                 }
                             }
                         }
@@ -308,18 +294,72 @@ fun TodayScreen(
         }
         else -> OpFormat.updatedAgo(prefs.lastSyncAtMs)
     }
+    val todayStyle = TodayStyle.fromId(prefs.todayStyle)
+    val staySheet = remember(prefs.cachedTodayOfficesJson, heroIn, heroOffice, prefs.timezone, tick) {
+        officeStaySheet(
+            json = prefs.cachedTodayOfficesJson,
+            inOffice = heroIn,
+            officeName = heroOffice,
+            tz = prefs.timezone,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+    val sinceLabel = OpFormat.sinceOnlyLabel(heroSince, prefs.timezone).takeIf { it.isNotBlank() }
+    val listState = rememberLazyListState()
+    val showCompact by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+
+    fun checkNow() {
+        if (checking) return
+        if (!fineOk) {
+            onRequestPermissions()
+            return
+        }
+        checking = true
+        scope.launch {
+            val loc = currentFix(ctx)
+            if (loc == null) {
+                checking = false
+                Toast.makeText(ctx, "No location fix yet. Try again in a moment.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val s = withContext(Dispatchers.IO) {
+                repo.forceDetect(loc.latitude, loc.longitude, loc.accuracy.toDouble(), LocationFlags.isMock(loc))
+            }
+            checking = false
+            if (s.unauthorized) {
+                onUnauthorized()
+                return@launch
+            }
+            if (s.ok) {
+                state = s
+                stateAtMs = System.currentTimeMillis()
+            }
+            Toast.makeText(
+                ctx,
+                when {
+                    !s.ok -> s.message ?: "Could not check. Try again."
+                    s.inOffice -> "In at ${s.officeName ?: "office"}"
+                    else -> "Out of office"
+                },
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
 
     Box(
         Modifier
             .fillMaxSize()
             .nestedScroll(pullState.nestedScrollConnection),
     ) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
+        val heroReady = !(loading && !state.ok) && !(needsPerms && !prefs.isViewAsActive)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
         ) {
+            item(key = "hero") {
+                Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 20.dp)) {
             Wordmark(
                 Modifier
                     .clip(OpShape.Pill)
@@ -364,41 +404,59 @@ fun TodayScreen(
                         visitDays = state.monthVisitDays,
                         onClick = onOpenMonth,
                     )
+                    Spacer(Modifier.height(20.dp))
                 }
                 else -> {
-                    StatusHero(
+                    TodayStyleHero(
+                        style = todayStyle,
                         inOffice = heroIn,
                         officeName = heroOffice,
-                        forSinceLabel = OpFormat.forSinceLabel(heroSince, prefs.timezone),
-                        lastInOffice = prefs.lastOfficeName.takeIf { it.isNotBlank() },
+                        sinceLabel = sinceLabel,
                         updatedLabel = updatedMeta,
-                        fenceRadiusMeters = prefs.fenceRadius.toInt().coerceAtLeast(1),
+                        lastInOffice = prefs.lastOfficeName.takeIf { it.isNotBlank() },
                     )
                     Spacer(Modifier.height(16.dp))
-                    val todayRecord = remember(state) {
-                        val zone = OpFormat.zone(prefs.timezone)
-                        MonthRecords.parseToday(prefs.cachedHolidaysJson, prefs.cachedLeaveDaysJson, LocalDate.now(zone).toString())
+                }
+            }
+                }
+            }
+            if (heroReady) {
+                stickyHeader(key = "compact") {
+                    if (showCompact) {
+                        CompactStatusBar(inOffice = heroIn, officeName = heroOffice, sinceLabel = sinceLabel)
                     }
-                    TodayRecordNotice(todayRecord.first, todayRecord.second, state.pointsTarget)
-                    TodayPointsCard(
-                        pointsToday = state.pointsToday,
-                        visits = visitRows,
-                        hoursToday = state.hoursToday,
-                        advised = prefs.dayHours.toDouble(),
-                        edited = editedToday,
-                        pendingReason = pendingToday,
-                        onFix = { fixing = true },
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    CompactMonthProgress(
-                        current = state.monthPoints,
-                        target = state.pointsTarget,
-                        visitDays = state.monthVisitDays,
-                        onClick = onOpenMonth,
-                    )
-                    Spacer(Modifier.height(24.dp))
+                }
+                item(key = "stays") {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+                        val todayRecord = remember(state) {
+                            val zone = OpFormat.zone(prefs.timezone)
+                            MonthRecords.parseToday(prefs.cachedHolidaysJson, prefs.cachedLeaveDaysJson, LocalDate.now(zone).toString())
+                        }
+                        TodayRecordNotice(todayRecord.first, todayRecord.second, state.pointsTarget)
+                        TodayPointsCard(
+                            pointsToday = state.pointsToday,
+                            sheet = staySheet,
+                            hoursToday = state.hoursToday,
+                            advised = prefs.dayHours.toDouble(),
+                            edited = editedToday,
+                            pendingReason = pendingToday,
+                            onFix = { fixing = true },
+                        )
+                    }
+                }
+                item(key = "meter") {
+                    Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
+                        CompactMonthProgress(
+                            current = state.monthPoints,
+                            target = state.pointsTarget,
+                            visitDays = state.monthVisitDays,
+                            onClick = onOpenMonth,
+                        )
+                    }
+                }
+                item(key = "colleagues") {
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 24.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -406,7 +464,7 @@ fun TodayScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
-                                    .weight(1f, fill = false)
+                                    .weight(1f)
                                     .clickable(onClick = onOpenColleagues)
                                     .padding(end = 12.dp),
                             ) {
@@ -437,6 +495,13 @@ fun TodayScreen(
                                     .padding(end = 12.dp),
                             )
                         }
+                        OpSecondaryButton(
+                            label = if (checking) "Checking..." else "Check now",
+                            onClick = { checkNow() },
+                            enabled = !checking && !prefs.isViewAsReadonly,
+                            leadingIcon = Icons.Outlined.Sync,
+                            modifier = Modifier,
+                        )
                     }
                 }
             }
@@ -469,10 +534,38 @@ fun TodayScreen(
     }
 }
 
+/** Sticks to the top once the hero scrolls away: In or Out pill, office, since. */
+@Composable
+private fun CompactStatusBar(inOffice: Boolean, officeName: String?, sinceLabel: String?) {
+    val p = LocalOpPalette.current
+    Column(Modifier.fillMaxWidth().background(p.bg)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusBadge(inOffice)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                listOfNotNull(
+                    officeName?.takeIf { inOffice && it.isNotBlank() },
+                    sinceLabel?.replaceFirstChar { it.lowercase() },
+                ).joinToString(", "),
+                style = OpType.Meta,
+                color = p.ink2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        DividerLine()
+    }
+}
+
 @Composable
 private fun TodayPointsCard(
     pointsToday: Int,
-    visits: List<TodayVisitRow>,
+    sheet: OfficeStaySheet,
     hoursToday: Double,
     advised: Double,
     edited: Boolean,
@@ -482,7 +575,7 @@ private fun TodayPointsCard(
     val p = LocalOpPalette.current
     OpCard {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Today", style = OpType.Label, color = p.ink)
+            Text(sheet.title, style = OpType.Label, color = p.ink)
             Spacer(Modifier.width(12.dp))
             Text(
                 "Fix today",
@@ -493,58 +586,144 @@ private fun TodayPointsCard(
             )
             Spacer(Modifier.weight(1f))
             Text(
-                if (pointsToday == 1) "1 point" else "$pointsToday points",
-                style = OpType.Heading,
+                pointsToday.toString(),
+                style = OpType.Number.copy(fontSize = 32.sp),
                 color = p.ink,
             )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                if (pointsToday == 1) "point" else "points",
+                style = OpType.Label,
+                color = p.ink2,
+            )
         }
-        Text(
-            "Earned today",
-            style = OpType.Meta,
-            color = p.ink3,
-            modifier = Modifier.padding(top = 2.dp, bottom = 12.dp),
-        )
         if (pendingReason != null) {
             Text(
                 "Sent for approval. $pendingReason",
                 style = OpType.Meta,
                 color = p.ink2,
-                modifier = Modifier.padding(bottom = 8.dp),
+                modifier = Modifier.padding(top = 8.dp),
             )
         } else if (edited) {
-            Text("Edited by you", style = OpType.Meta, color = OpColor.Accent, modifier = Modifier.padding(bottom = 8.dp))
-        }
-        if (visits.isEmpty()) {
             Text(
-                "No visits yet today. Points appear when you arrive at an office.",
+                "Edited by you",
+                style = OpType.Meta,
+                color = OpColor.Accent,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        if (sheet.stays.isEmpty()) {
+            Text(
+                "No office yet today.",
                 style = OpType.Body,
                 color = p.ink2,
+                modifier = Modifier.padding(top = 12.dp),
             )
         } else {
-            visits.forEachIndexed { i, row ->
-                if (i > 0) DividerLine()
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(row.officeName, style = OpType.Label.copy(fontWeight = FontWeight.SemiBold), color = p.ink)
-                        Text(
-                            if (row.stillIn) "${row.timeLabel}, still In" else row.timeLabel,
-                            style = OpType.Meta,
-                            color = p.ink2,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                    Text(row.durationLabel, style = OpType.Label, color = p.ink2)
-                }
+            StayHeader()
+            sheet.stays.forEach { row ->
+                DividerLine()
+                StayLine(row)
+            }
+            DividerLine()
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Total today", style = OpType.Label.copy(fontWeight = FontWeight.SemiBold), color = p.ink, modifier = Modifier.weight(1f))
+                Text(sheet.totalLabel, style = OpType.Label.copy(fontWeight = FontWeight.SemiBold), color = p.ink)
+            }
+            if (sheet.byOfficeLine != null) {
+                Text(sheet.byOfficeLine, style = OpType.Meta, color = p.ink3)
+                Text(
+                    "Travel between offices is not counted.",
+                    style = OpType.Meta,
+                    color = p.ink3,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
             }
         }
         HoursFyiRow(hoursToday, advised)
     }
+}
+
+@Composable
+private fun StayHeader() {
+    val p = LocalOpPalette.current
+    Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp)) {
+        StayCell("Office", 1.4f, p.ink3, start = true)
+        StayCell("In", 0.9f, p.ink3, start = true)
+        StayCell("Out", 1f, p.ink3, start = true)
+        StayCell("Time", 0.8f, p.ink3, start = false)
+    }
+}
+
+@Composable
+private fun StayLine(row: OfficeStayRow) {
+    val p = LocalOpPalette.current
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 10.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            row.officeName,
+            style = OpType.Label.copy(fontWeight = FontWeight.SemiBold),
+            color = p.ink,
+            modifier = Modifier.weight(1.4f).padding(end = 6.dp),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            row.inLabel,
+            style = OpType.Meta,
+            color = p.ink,
+            modifier = Modifier.weight(0.9f).padding(end = 4.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (row.stillIn) {
+            Row(
+                Modifier.weight(1f).padding(end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(OpColor.Ok),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("Still In", style = OpType.Meta, color = p.ink, maxLines = 1)
+            }
+        } else {
+            Text(
+                row.outLabel,
+                style = OpType.Meta,
+                color = p.ink,
+                modifier = Modifier.weight(1f).padding(end = 4.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Column(Modifier.weight(0.8f), horizontalAlignment = Alignment.End) {
+            Text(row.timeLabel, style = OpType.Meta, color = p.ink, textAlign = TextAlign.End)
+            if (row.stillIn) {
+                Text("so far", style = OpType.Meta, color = p.ink2, textAlign = TextAlign.End)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.StayCell(label: String, weight: Float, color: androidx.compose.ui.graphics.Color, start: Boolean) {
+    Text(
+        label,
+        style = OpType.Meta,
+        color = color,
+        modifier = Modifier.weight(weight),
+        textAlign = if (start) TextAlign.Start else TextAlign.End,
+        maxLines = 1,
+    )
 }
 
 @Composable
@@ -586,68 +765,6 @@ private fun PermissionsBlock(onRequestPermissions: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
         OpPrimaryButton(label = "Allow location", onClick = onRequestPermissions)
-    }
-}
-
-/** Flatten sync todayOffices into per-visit rows for the Today card. */
-private fun parseTodayVisits(
-    json: String,
-    inOffice: Boolean,
-    officeName: String?,
-    tz: String,
-    gapMinutes: Int,
-    sampleIntervalMinutes: Int,
-): List<TodayVisitRow> {
-    return try {
-        val officesArr = JSONArray(json)
-        if (officesArr.length() == 0) {
-            return emptyList()
-        }
-        val rows = mutableListOf<TodayVisitRow>()
-        for (oi in 0 until officesArr.length()) {
-            val o = officesArr.getJSONObject(oi)
-            val name = o.optString("name").ifBlank { "Office" }
-            val visits = o.optJSONArray("visits") ?: continue
-            val gapMs = (gapMinutes.coerceAtLeast(1) + sampleIntervalMinutes.coerceAtLeast(0)) * 60_000L
-            var segIn = ""
-            var segOut = ""
-            fun flush(last: Boolean) {
-                if (segIn.isBlank()) return
-                val stillIn = last && inOffice && oi == officesArr.length() - 1 &&
-                    (officeName == null || name == officeName)
-                val inMs = runCatching { java.time.Instant.parse(segIn).toEpochMilli() }.getOrDefault(0L)
-                val outMs = runCatching { java.time.Instant.parse(segOut).toEpochMilli() }.getOrDefault(inMs)
-                val spanMin = ((outMs - inMs).coerceAtLeast(0L) / 60_000L).toInt()
-                val timeLabel = if (stillIn) {
-                    OpFormat.fmtTime(segIn, tz)
-                } else {
-                    "${OpFormat.fmtTime(segIn, tz)} to ${OpFormat.fmtTime(segOut, tz)}"
-                }
-                rows += TodayVisitRow(
-                    officeName = name,
-                    timeLabel = timeLabel,
-                    durationLabel = OpFormat.durationHm(spanMin / 60.0),
-                    stillIn = stillIn,
-                )
-                segIn = ""
-                segOut = ""
-            }
-            for (vi in 0 until visits.length()) {
-                val v = visits.getJSONObject(vi)
-                val inAt = v.optString("in_at")
-                val outAt = v.optString("out_at")
-                val inMs = runCatching { java.time.Instant.parse(inAt).toEpochMilli() }.getOrDefault(0L)
-                val prevOutMs = runCatching { java.time.Instant.parse(segOut).toEpochMilli() }.getOrDefault(0L)
-                val bridged = segIn.isNotBlank() && inMs > 0L && prevOutMs > 0L && inMs - prevOutMs <= gapMs
-                if (!bridged) flush(last = false)
-                if (segIn.isBlank()) segIn = inAt
-                segOut = outAt
-            }
-            flush(last = true)
-        }
-        rows
-    } catch (e: Exception) {
-        emptyList()
     }
 }
 

@@ -89,6 +89,8 @@ describe("auto approve classifier", () => {
   const base = {
     requiresApproval: false,
     isAdminSelf: false,
+    adminSelfMode: "auto" as "auto" | "another_admin",
+    otherActiveAdminExists: true,
     autoApprovedThisMonth: 0,
     limit: 4,
     requireSync: true,
@@ -118,11 +120,43 @@ describe("auto approve classifier", () => {
     );
   });
 
-  it("never auto approves an admin on their own data", () => {
-    expect(classifyCorrection({ ...base, isAdminSelf: true })).toEqual({
+  it("auto approves an admin's own correction by default, like everyone else", () => {
+    expect(classifyCorrection({ ...base, isAdminSelf: true })).toEqual({ outcome: "auto_approved", reason: null });
+  });
+
+  it("always auto approves the sole admin, even over the limit, with no phone data, or on approve-each", () => {
+    const sole = { ...base, isAdminSelf: true, otherActiveAdminExists: false, adminSelfMode: "another_admin" as const };
+    expect(classifyCorrection(sole)).toEqual({ outcome: "auto_approved", reason: null });
+    expect(classifyCorrection({ ...sole, requiresApproval: true })).toEqual({ outcome: "auto_approved", reason: null });
+    expect(classifyCorrection({ ...sole, autoApprovedThisMonth: 9, hasPhoneData: false }).outcome).toBe(
+      "auto_approved",
+    );
+  });
+
+  it("sends an admin's own correction to another admin with reason admin_self", () => {
+    expect(classifyCorrection({ ...base, isAdminSelf: true, adminSelfMode: "another_admin" })).toEqual({
       outcome: "pending",
-      reason: "Admins cannot auto approve their own corrections.",
+      reason: "Another admin approves your own corrections.",
+      reasonCode: "admin_self",
     });
+  });
+
+  it("does not send a non-admin to another admin in another_admin mode", () => {
+    expect(classifyCorrection({ ...base, adminSelfMode: "another_admin" }).outcome).toBe("auto_approved");
+  });
+
+  it("approve-each wins over admin_self when another admin exists", () => {
+    const r = classifyCorrection({ ...base, isAdminSelf: true, adminSelfMode: "another_admin", requiresApproval: true });
+    expect(r).toEqual({ outcome: "pending", reason: "An admin approves this one." });
+  });
+
+  it("still applies the monthly limit and the no-phone-data check to an admin in auto mode", () => {
+    expect(classifyCorrection({ ...base, isAdminSelf: true, autoApprovedThisMonth: 4 }).reason).toBe(
+      "Over 4 this month.",
+    );
+    expect(classifyCorrection({ ...base, isAdminSelf: true, hasPhoneData: false }).reason).toBe(
+      "No phone data that day.",
+    );
   });
 
   it("rejects a time later than now and allows Still In", () => {

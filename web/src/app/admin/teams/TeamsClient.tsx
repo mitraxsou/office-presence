@@ -205,12 +205,12 @@ export default function TeamsClient() {
                     <tbody>
                       {team.members.map((m) => (
                         <tr key={m.id}>
-                          <td>
+                          <td data-label="Person">
                             <b>{m.name}</b>
                             <div className="op-meta">{m.email}</div>
                           </td>
-                          <td className="op-ink2">{m.managerName ? `Manager: ${m.managerName}` : "No manager"}</td>
-                          <td className="r">
+                          <td className="op-ink2" data-label="Manager">{m.managerName ? `Manager: ${m.managerName}` : "No manager"}</td>
+                          <td className="r" data-label="">
                             <button
                               type="button"
                               className="btn btn-ghost"

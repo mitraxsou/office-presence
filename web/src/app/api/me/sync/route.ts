@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { resolveActor, unauthorized } from "@/lib/actor";
 import { recordApiActivity } from "@/lib/device-api-activity";
-import { getPolicy } from "@/lib/policy";
+import { getPolicy, phonePolicy } from "@/lib/policy";
 import { isStatusFresh, monthKeyInTz, recomputeUserPresence } from "@/lib/presence";
 import { officesForUser } from "@/lib/offices-view";
 import { dayKeyInTz } from "@/lib/visit-calculator";
@@ -142,7 +142,7 @@ export async function GET(request: Request) {
     },
     team,
     device: device ? { id: device.id, label: device.label, platform: device.platform } : null,
-    policy: s.rules,
+    policy: phonePolicy(s.rules),
     offices,
     office: first
       ? { name: first.name, latitude: first.latitude, longitude: first.longitude, radiusMeters: first.radiusMeters }

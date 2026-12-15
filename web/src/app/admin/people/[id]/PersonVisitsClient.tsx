@@ -147,6 +147,7 @@ export default function PersonVisitsClient(props: PersonVisitsProps) {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [history, setHistory] = useState<HistoryRow[]>([]);
   const [addDay, setAddDay] = useState("");
   const [addOffice, setAddOffice] = useState(props.offices[0]?.id ?? "");
@@ -329,6 +330,7 @@ export default function PersonVisitsClient(props: PersonVisitsProps) {
     setNotify(true);
     setReason("");
     setError(null);
+    setConfirmDelete(false);
     setDrawer("edit");
   }
 
@@ -404,6 +406,47 @@ export default function PersonVisitsClient(props: PersonVisitsProps) {
             : r,
         ),
       );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function requestDelete() {
+    if (!editDay || !reason.trim()) {
+      setError("Reason is required.");
+      return;
+    }
+    setError(null);
+    setConfirmDelete(true);
+  }
+
+  async function deleteDay() {
+    if (!editDay || !reason.trim()) {
+      setError("Reason is required.");
+      setConfirmDelete(false);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/admin/people/${props.userId}/days/${editDay}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: reason.trim(), notify }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(j.error || "Could not delete.");
+        return;
+      }
+      const removedDay = editDay;
+      setRows((prev) => prev.filter((r) => r.dayKey !== removedDay));
+      if (typeof j.monthPoints === "number") setMonthPoints(j.monthPoints);
+      const closed = j.pendingClosed ? " The open request was closed." : "";
+      const notified = notify ? ` ${firstName} was notified.` : "";
+      setToast(`${removedDay} was removed.${closed}${notified}`);
+      setConfirmDelete(false);
+      setDrawer(null);
     } finally {
       setBusy(false);
     }
@@ -857,10 +900,12 @@ export default function PersonVisitsClient(props: PersonVisitsProps) {
                   ? `${monthName}, newest first`
                   : drawer === "add"
                     ? "For a day the phone missed. Applies right away."
-                    : "Changes apply right away. No approval needed."}
+                    : confirmDelete
+                      ? "Delete this day? Visits and phone check-ins for this day are removed. The day will not count."
+                      : "Changes apply right away. No approval needed."}
               </p>
 
-              {drawer === "edit" ? (
+              {drawer === "edit" && !confirmDelete ? (
                 <>
                   <div className="op-meta" style={{ marginTop: 22, display: "grid", gridTemplateColumns: "1.5fr .8fr .8fr 34px", gap: 8, fontWeight: 600 }}>
                     <span>Office</span>
@@ -1045,7 +1090,8 @@ export default function PersonVisitsClient(props: PersonVisitsProps) {
                     history.map((h, i) => (
                       <div key={i} className="op-hist">
                         <b>
-                          {h.actor} {h.action.replace(/\./g, " ")}
+                          {h.actor}{" "}
+                          {h.action === "person.day.delete" ? "Deleted day" : h.action.replace(/\./g, " ")}
                           {h.day ? ` ${h.day}` : ""}
                         </b>
                         <div className="op-meta">{new Date(h.at).toLocaleString()}</div>
@@ -1067,10 +1113,23 @@ export default function PersonVisitsClient(props: PersonVisitsProps) {
             </div>
 
             <div className="op-drawer-actions">
-              {drawer === "edit" ? (
+              {drawer === "edit" && confirmDelete ? (
+                <>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void deleteDay()}>
+                    {busy ? "Deleting..." : "Delete day"}
+                  </button>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setConfirmDelete(false)}>
+                    Cancel
+                  </button>
+                </>
+              ) : null}
+              {drawer === "edit" && !confirmDelete ? (
                 <>
                   <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void saveEdit()}>
                     {busy ? "Saving..." : "Save changes"}
+                  </button>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={requestDelete}>
+                    Delete day
                   </button>
                   <button type="button" className="btn btn-secondary btn-sm" onClick={() => setDrawer(null)}>
                     Cancel

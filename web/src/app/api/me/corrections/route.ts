@@ -115,6 +115,10 @@ export async function POST(request: Request) {
   const future = futureTimeError(visitTimes(requested), new Date());
   if (future) return NextResponse.json({ error: future }, { status: 400 });
 
+  // Set at creation so it survives a later role change. Admin clean-up and review use it.
+  // judgeCorrection counts the other active admins for the sole-admin rule.
+  const own = actor.user.role === "admin";
+
   const recorded = await dayVisitSnapshot(actor.user.id, dayKey);
   const effect = await previewEffect(actor.user.id, dayKey, requested);
 
@@ -129,6 +133,7 @@ export async function POST(request: Request) {
       reason,
       recorded,
       requested,
+      ownByAdmin: own,
     },
   });
   await prisma.auditLog.create({
@@ -161,6 +166,8 @@ export async function POST(request: Request) {
       effect,
       outcome: "pending",
       reason: judged.reason,
+      ...(judged.reasonCode ? { reasonCode: judged.reasonCode } : {}),
+      own,
       appliedImmediately: false,
     });
   }
@@ -178,6 +185,7 @@ export async function POST(request: Request) {
     effect,
     outcome: "auto_approved",
     reason: null,
+    own,
     appliedImmediately: true,
   });
 }

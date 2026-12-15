@@ -1,8 +1,45 @@
 import { NextResponse } from "next/server";
 import { resolveActor, unauthorized } from "@/lib/actor";
 import { futureTimeError, buttonLabel } from "@/lib/correction-approval";
-import { officeIdsFromQuery } from "@/lib/correction-request";
+import { prisma } from "@/lib/db";
+import { officeIdsFromQuery, parseCorrectionRequest } from "@/lib/correction-request";
 import { judgeCorrection, previewEffect, visitTimes, type RequestedSnapshot } from "@/lib/corrections";
+
+/** Multi-visit preview. Body is { day, requested: { visits }, surface? }. Nothing is saved. */
+export async function POST(request: Request) {
+  const actor = await resolveActor(request);
+  if (!actor) return unauthorized();
+  const body = await request.json().catch(() => ({}));
+  const day = String(body.day ?? body.dayKey ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    return NextResponse.json({ error: "day required" }, { status: 400 });
+  }
+  const surface = body.surface === "today" ? "today" : "review";
+  const parsed = parseCorrectionRequest(body, day);
+  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+  if (parsed.officeIds.length) {
+    const active = await prisma.officeLocation.findMany({
+      where: { id: { in: parsed.officeIds }, status: "active" },
+      select: { id: true },
+    });
+    if (active.length !== parsed.officeIds.length) {
+      return NextResponse.json({ error: "Office not found" }, { status: 404 });
+    }
+  }
+  const future = futureTimeError(visitTimes(parsed.requested), new Date());
+  if (future) return NextResponse.json({ error: future }, { status: 400 });
+  const [effect, judged] = await Promise.all([
+    previewEffect(actor.user.id, day, parsed.requested),
+    judgeCorrection(actor.user.id, actor.user.role, day),
+  ]);
+  return NextResponse.json({
+    effect,
+    outcome: judged.outcome,
+    reason: judged.reason,
+    ...(judged.reasonCode ? { reasonCode: judged.reasonCode } : {}),
+    button: buttonLabel(judged.outcome, surface),
+  });
+}
 
 export async function GET(request: Request) {
   const actor = await resolveActor(request);

@@ -14,10 +14,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -41,6 +45,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +57,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +77,7 @@ import com.pwc.officepresence.ui.theme.OpShape
 import com.pwc.officepresence.ui.theme.OpType
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.YearMonth
@@ -86,6 +94,14 @@ private data class DayInfo(
     val firstIn: String?,
     val lastOut: String?,
     val corrected: Boolean = false,
+    val cleaned: List<CleanedVisitRow> = emptyList(),
+)
+
+private data class DayToast(
+    val dayKey: String,
+    val message: String,
+    val detail: String?,
+    val undoId: String?,
 )
 
 private data class PendingCorrection(
@@ -129,12 +145,27 @@ fun MonthScreen(
     var leaveBusy by remember { mutableStateOf(false) }
     var leaveError by remember { mutableStateOf<String?>(null) }
     var opened by remember { mutableStateOf(false) }
+    var dayToast by remember { mutableStateOf<DayToast?>(null) }
+    var undoing by remember { mutableStateOf(false) }
 
-    fun reload(month: String? = monthKey) {
+    LaunchedEffect(dayToast) {
+        if (dayToast != null) {
+            kotlinx.coroutines.delay(10_000)
+            dayToast = null
+        }
+    }
+
+    fun markDirty(month: String) {
+        val dirty = prefs.dirtyMonthsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableSet()
+        dirty.add(month)
+        prefs.dirtyMonthsCsv = dirty.joinToString(",")
+    }
+
+    fun reload(month: String? = monthKey, keepDay: Boolean = false) {
         val targetMonth = month ?: monthKey
         requestedMonth = targetMonth
         monthKey = targetMonth
-        selectedDay = null
+        if (!keepDay) selectedDay = null
         err = null
         // Offices come from prefs (filled by Today/sync); skip a third network hop.
         offices = prefs.offices()
@@ -374,7 +405,10 @@ fun MonthScreen(
         }
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { selectedDay = null },
+            onDismissRequest = {
+                selectedDay = null
+                dayToast = null
+            },
             sheetState = sheetState,
             containerColor = p.surface,
             shape = OpShape.Sheet,
@@ -382,6 +416,7 @@ fun MonthScreen(
             val records = MonthRecords.parse(report)
             val exception = records.exceptions[day]
             val hasVisit = info?.intervals?.isNotEmpty() == true
+            val toast = dayToast?.takeIf { it.dayKey == day }
             if (exception != null && !hasVisit) {
                 ExceptionDayDetail(day, exception, prefs.timezone)
             } else DayDetailSheet(
@@ -391,9 +426,56 @@ fun MonthScreen(
                 decided = decided,
                 approvedToast = approvedToast,
                 tz = prefs.timezone,
-                gapMinutes = prefs.gapMinutes,
                 readonly = prefs.isViewAsReadonly,
                 readonlyName = prefs.viewAsTargetName,
+                offices = offices,
+                minVisitMinutes = prefs.minVisitMinutes,
+                mergeWindowMinutes = prefs.mergeWindowMinutes,
+                api = repo.api,
+                toast = toast,
+                undoing = undoing,
+                onClose = {
+                    selectedDay = null
+                    dayToast = null
+                },
+                onChanged = { result ->
+                    markDirty(day.take(7))
+                    dayToast = if (!result.pending) {
+                        DayToast(
+                            dayKey = day,
+                            message = "Day updated. Admins can see this change.",
+                            detail = if (result.own) "Auto approved. It is marked as your own correction for other admins." else null,
+                            undoId = result.requestId,
+                        )
+                    } else {
+                        DayToast(
+                            dayKey = day,
+                            message = "Sent for approval.",
+                            detail = result.reason ?: "An admin reviews it. Your day changes only if it is approved.",
+                            undoId = null,
+                        )
+                    }
+                    reload(monthKey, keepDay = true)
+                },
+                onUndoToast = { id ->
+                    undoing = true
+                    thread {
+                        val res = runCatching { repo.api.undoCorrection(id) }.getOrNull()
+                        main.post {
+                            undoing = false
+                            if (res?.ok() == true) {
+                                dayToast = null
+                                markDirty(day.take(7))
+                                reload(monthKey, keepDay = true)
+                                Toast.makeText(ctx, "Change undone.", Toast.LENGTH_SHORT).show()
+                            } else {
+                                dayToast = dayToast?.copy(
+                                    detail = res?.optString("error")?.takeIf { it.isNotBlank() } ?: "Could not undo. Try again.",
+                                )
+                            }
+                        }
+                    }
+                },
                 onRequestCorrection = {
                     selectedDay = null
                     correctionDay = day
@@ -472,20 +554,6 @@ fun MonthScreen(
 }
 
 @Composable
-private fun DayStat(label: String, value: String) {
-    val p = LocalOpPalette.current
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, style = OpType.Meta, color = p.ink3)
-        Text(
-            value,
-            style = OpType.Label.copy(fontWeight = FontWeight.SemiBold),
-            color = p.ink,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-    }
-}
-
-@Composable
 private fun DayDetailSheet(
     dayKey: String,
     info: DayInfo?,
@@ -493,9 +561,17 @@ private fun DayDetailSheet(
     decided: PendingCorrection?,
     approvedToast: String? = null,
     tz: String,
-    gapMinutes: Int,
     readonly: Boolean = false,
     readonlyName: String = "",
+    offices: List<Office>,
+    minVisitMinutes: Int,
+    mergeWindowMinutes: Int,
+    api: com.pwc.officepresence.data.ApiClient,
+    toast: DayToast?,
+    undoing: Boolean,
+    onClose: () -> Unit,
+    onChanged: (DayChangeResult) -> Unit,
+    onUndoToast: (String) -> Unit,
     onRequestCorrection: () -> Unit,
     onRequestAgain: () -> Unit,
     onCancelRequest: (String) -> Unit,
@@ -503,270 +579,474 @@ private fun DayDetailSheet(
     records: @Composable () -> Unit = {},
 ) {
     val p = LocalOpPalette.current
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
-        if (approvedToast != null) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(OpShape.Card)
-                    .background(p.ink)
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Outlined.Check, contentDescription = null, tint = p.surface, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(approvedToast, color = p.surface, style = OpType.Meta)
+    val ctx = LocalContext.current
+    val zone = remember(tz) { OpFormat.zone(tz) }
+    val isToday = dayKey == LocalDate.now(zone).toString()
+    val visits = remember(info) { dayVisitsFromIntervals(info?.intervals.orEmpty(), info?.officeName, System.currentTimeMillis()) }
+    val stays = remember(visits) { groupDayStays(visits) }
+    val unusual = remember(stays, zone) { stays.indices.filter { isUnusualStay(stays[it], zone) }.toSet() }
+    val dayPoints = info?.points ?: 0
+    val dayCorrected = info?.corrected == true || decided?.status == "approved" || decided?.status == "auto_approved"
+    val canEdit = !readonly && pending == null && visits.isNotEmpty()
+    val officeOrder = stays.map { it.officeId.ifBlank { it.officeName } }.distinct()
+    val tones = listOf(p.ink, p.ink3, p.ink2)
+
+    var change by remember(dayKey) { mutableStateOf<StayAction?>(null) }
+    var showShort by remember(dayKey) { mutableStateOf(false) }
+    var expanded by remember(dayKey) { mutableStateOf(setOf<Long>()) }
+    var selecting by remember(dayKey) { mutableStateOf(false) }
+    var selected by remember(dayKey) { mutableStateOf(setOf<Int>()) }
+    var options by remember(dayKey) { mutableStateOf<Pair<String, List<Int>>?>(null) }
+    LaunchedEffect(visits) {
+        selected = selected.filter { it < visits.size }.toSet()
+        if (selected.isEmpty()) selecting = false
+    }
+
+    val action = change
+    if (action != null) {
+        DayChangeScreen(
+            action = action,
+            dayKey = dayKey,
+            tz = tz,
+            visits = visits,
+            offices = offices,
+            dayPoints = dayPoints,
+            isToday = isToday,
+            api = api,
+            onBack = { change = null },
+            onDone = { result ->
+                change = null
+                selecting = false
+                selected = emptySet()
+                onChanged(result)
+            },
+        )
+        return
+    }
+    if (showShort) {
+        ShortVisitsSheet(
+            dayKey = dayKey,
+            rows = info?.cleaned.orEmpty(),
+            tz = tz,
+            minVisitMinutes = minVisitMinutes,
+            mergeWindowMinutes = mergeWindowMinutes,
+            canAdd = !readonly && pending == null,
+            onBack = { showShort = false },
+            onAddVisit = {
+                showShort = false
+                val first = info?.cleaned?.firstOrNull { !it.merged }
+                val start = first?.let { parseIsoMs(it.startAt) }
+                val end = first?.let { parseIsoMs(it.endAt) }?.let { e ->
+                    if (start != null) maxOf(e, start + minVisitMinutes.coerceAtLeast(1) * 60_000L) else e
+                }
+                change = StayAction.AddVisit(start, end, first?.officeName)
+            },
+        )
+        return
+    }
+
+    fun stayTitle(stay: DayStay): String {
+        val s = OpFormat.fmtTime(Instant.ofEpochMilli(stay.startMs).toString(), tz)
+        val e = if (stay.open) "Still In" else OpFormat.fmtTime(Instant.ofEpochMilli(stay.endMs).toString(), tz)
+        return "${stay.officeName}, $s to $e"
+    }
+    fun toggle(indexes: List<Int>) {
+        val all = indexes.all { it in selected }
+        selected = if (all) selected - indexes.toSet() else selected + indexes
+        if (selected.isEmpty()) selecting = false
+    }
+
+    Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+            if (toast != null) {
+                DayToastBar(
+                    message = toast.message,
+                    detail = toast.detail,
+                    onUndo = toast.undoId?.let { id -> { onUndoToast(id) } },
+                    undoing = undoing,
+                )
+                Spacer(Modifier.height(12.dp))
+            } else if (approvedToast != null) {
+                DayToastBar(message = approvedToast, detail = null, onUndo = null)
+                Spacer(Modifier.height(12.dp))
             }
-            Spacer(Modifier.height(16.dp))
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(Modifier.weight(1f)) {
-                Text(OpFormat.fmtDayTitle(dayKey), style = OpType.Heading, color = p.ink)
-                when {
-                    pending != null -> Text("Recorded: ${recordedLabel(info)}", style = OpType.Meta, color = p.ink2)
-                    decided?.status == "approved" -> Text(
-                        listOfNotNull(
-                            info?.officeName,
-                            info?.points?.takeIf { it > 0 }?.let { PointsFormat.countsAs(it).replaceFirst("Counts as", "counts as") },
-                        ).joinToString(", "),
-                        style = OpType.Meta,
-                        color = p.ink2,
+            if (selecting) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (selected.size == 1) "1 visit selected" else "${selected.size} visits selected",
+                        style = OpType.Heading,
+                        color = p.ink,
+                        modifier = Modifier.weight(1f),
                     )
-                    info != null && info.points > 0 -> {
-                        val officeCount = info.intervals.map {
-                            it.optString("officeName").ifBlank { info.officeName ?: "Office" }
-                        }.distinct().size
+                    Text(
+                        "Done",
+                        style = OpType.Label,
+                        color = p.ink,
+                        textDecoration = TextDecoration.Underline,
+                        modifier = Modifier
+                            .clickable {
+                                selecting = false
+                                selected = emptySet()
+                            }
+                            .padding(8.dp),
+                    )
+                }
+                Text(
+                    "Touch and hold a visit to start selecting, then tap others.",
+                    style = OpType.Meta,
+                    color = p.ink2,
+                )
+            } else {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(OpFormat.fmtDayTitle(dayKey), style = OpType.Heading, color = p.ink)
                         Text(
-                            if (officeCount >= 2) "$officeCount offices, ${info.intervals.size} visits"
-                            else info.officeName ?: "Office",
+                            if (pending != null) "Recorded: ${recordedLabel(info)}" else daySubtitle(visits),
                             style = OpType.Meta,
                             color = p.ink2,
                         )
                     }
-                    else -> Text("No visit", style = OpType.Meta, color = p.ink2)
-                }
-            }
-            when {
-                pending != null -> PendingBadge()
-                decided?.status == "approved" -> NeutralBadge("Approved", check = true)
-                decided?.status == "auto_approved" -> NeutralBadge("Auto approved", check = true)
-                decided?.status == "rejected" -> NeutralBadge("Not approved")
-                info != null && info.points > 0 -> Text(
-                    PointsFormat.countsAs(info.points),
-                    color = OpColor.OnAccent,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .clip(OpShape.Pill)
-                        .background(OpColor.Accent)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                )
-            }
-        }
-        Spacer(Modifier.height(16.dp))
-        records()
-
-        if (info != null && info.points > 0 && pending == null && decided?.status != "rejected") {
-            val officeCount = info.intervals.map {
-                it.optString("officeName").ifBlank { info.officeName ?: "Office" }
-            }.distinct().size
-            val visitCount = info.intervals.size.coerceAtLeast(1)
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                DayStat("Visits", "$visitCount")
-                if (officeCount >= 2) {
-                    DayStat("Offices", "$officeCount")
-                } else {
-                    DayStat("Hours", OpFormat.durationHm(info.hours))
-                }
-                DayStat("First In", OpFormat.fmtTime(info.firstIn, tz))
-                DayStat("Last Out", OpFormat.fmtTime(info.lastOut, tz))
-            }
-        }
-
-        when {
-            pending != null -> {
-                Row(Modifier.fillMaxWidth().clip(OpShape.Input).border(1.dp, p.line, OpShape.Input)) {
-                    Column(Modifier.weight(1f).padding(12.dp)) {
-                        Text("Recorded", style = OpType.Meta, color = p.ink3)
-                        Text(recordedLabel(info), style = OpType.Body, color = p.ink2, modifier = Modifier.padding(top = 4.dp))
-                    }
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .background(OpColor.AccentWash)
-                            .padding(12.dp),
-                    ) {
-                        Text("Requested", style = OpType.Meta, color = p.ink2)
-                        val req = pending.requested
-                        val visitLines = requestedVisitLines(req, info?.officeName, tz)
-                        if (req?.optBoolean("remove") == true) {
-                            Text("Should not count", style = OpType.Label.copy(fontWeight = FontWeight.Bold), color = p.ink)
-                        } else {
-                            visitLines.forEach { line ->
-                                Text(
-                                    line,
-                                    style = OpType.Label.copy(fontWeight = FontWeight.Bold),
-                                    color = p.ink,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-                Text(
-                    "Sent ${relativeSent(pending.createdAt)}. Not counted until approved.",
-                    style = OpType.Meta,
-                    color = p.ink3,
-                    modifier = Modifier.padding(top = 10.dp),
-                )
-                Spacer(Modifier.height(16.dp))
-                OpSecondaryButton("Cancel request", onClick = { onCancelRequest(pending.id) })
-            }
-            decided?.status == "rejected" -> {
-                Text(
-                    decided.decisionNote?.takeIf { it.isNotBlank() } ?: "An admin did not approve this request.",
-                    style = OpType.Body,
-                    color = p.ink2,
-                )
-                Spacer(Modifier.height(16.dp))
-                OpPrimaryButton("Request again", onClick = onRequestAgain)
-            }
-            else -> {
-                val intervals = info?.intervals.orEmpty()
-                val groups = linkedMapOf<String, MutableList<JSONObject>>()
-                intervals.forEach { iv ->
-                    val name = iv.optString("officeName").ifBlank { info?.officeName ?: "Office" }
-                    groups.getOrPut(name) { mutableListOf() }.add(iv)
-                }
-                if (groups.size >= 2) {
-                    val segs = intervals.mapNotNull { iv ->
-                        val start = runCatching {
-                            java.time.Instant.parse(iv.optString("startAt")).atZone(OpFormat.zone(tz))
-                        }.getOrNull() ?: return@mapNotNull null
-                        val end = runCatching {
-                            java.time.Instant.parse(iv.optString("endAt")).atZone(OpFormat.zone(tz))
-                        }.getOrNull() ?: return@mapNotNull null
-                        OfficeVisitSeg(
-                            officeName = iv.optString("officeName").ifBlank { info?.officeName ?: "Office" },
-                            startMin = start.hour * 60 + start.minute,
-                            endMin = (end.hour * 60 + end.minute).coerceAtLeast(start.hour * 60 + start.minute + 1),
+                    when {
+                        pending != null -> PendingBadge()
+                        decided?.status == "rejected" -> NeutralBadge("Not approved")
+                        dayPoints > 0 -> Text(
+                            pointBadgeLabel(dayPoints),
+                            color = OpColor.OnAccent,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(OpShape.Pill)
+                                .background(OpColor.Accent)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
-                    DayOfficeTimeline(segs)
-                    Spacer(Modifier.height(12.dp))
                 }
-                groups.entries.forEachIndexed { gi, (office, visits) ->
-                    if (groups.size >= 2) {
-                        val officeHours = visits.sumOf { it.optDouble("hours") }
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = if (gi == 0) 0.dp else 12.dp, bottom = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    Modifier
-                                        .size(10.dp)
-                                        .clip(OpShape.Pill)
-                                        .background(if (gi == 0) p.ink else if (gi == 1) p.ink3 else p.ink2),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(office, style = OpType.Label.copy(fontWeight = FontWeight.SemiBold), color = if (gi == 0) p.ink else p.ink2)
-                            }
-                            Text(OpFormat.durationHm(officeHours), style = OpType.Meta, color = p.ink2)
-                        }
+            }
+            if (visits.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                val officeCount = officeOrder.size
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DayStatTile("${visits.size}", "Visits", Modifier.weight(0.8f))
+                    if (officeCount >= 2) {
+                        DayStatTile("$officeCount", "Offices", Modifier.weight(0.8f))
+                    } else {
+                        DayStatTile(OpFormat.durationHm(info?.hours ?: 0.0), "Hours", Modifier.weight(1f))
                     }
-                    visits.forEachIndexed { i, iv ->
-                        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "${OpFormat.fmtTime(iv.optString("startAt"), tz)} to ${OpFormat.fmtTime(iv.optString("endAt"), tz)}",
-                                    style = OpType.Body,
-                                    color = p.ink,
-                                )
-                                if (info?.corrected == true || decided?.status == "approved" || decided?.status == "auto_approved") {
-                                    Spacer(Modifier.width(8.dp))
-                                    CorrectedTag()
+                    DayStatTile(
+                        OpFormat.fmtTime(Instant.ofEpochMilli(visits.first().startMs).toString(), tz),
+                        "First In",
+                        Modifier.weight(1.15f),
+                    )
+                    DayStatTile(
+                        if (visits.last().open) "Still In" else OpFormat.fmtTime(Instant.ofEpochMilli(visits.last().endMs).toString(), tz),
+                        "Last Out",
+                        Modifier.weight(1.15f),
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                DayTimeline24(stays, dayKey, zone, unusual)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        DividerLine()
+        val listState = rememberLazyListState()
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
+            ) {
+                item { Spacer(Modifier.height(12.dp)); records() }
+                if (pending != null) {
+                    item {
+                        Row(Modifier.fillMaxWidth().clip(OpShape.Input).border(1.dp, p.line, OpShape.Input)) {
+                            Column(Modifier.weight(1f).padding(12.dp)) {
+                                Text("Recorded", style = OpType.Meta, color = p.ink3)
+                                Text(recordedLabel(info), style = OpType.Body, color = p.ink2, modifier = Modifier.padding(top = 4.dp))
+                            }
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .background(OpColor.AccentWash)
+                                    .padding(12.dp),
+                            ) {
+                                Text("Requested", style = OpType.Meta, color = p.ink2)
+                                val req = pending.requested
+                                if (req?.optBoolean("remove") == true) {
+                                    Text("Should not count", style = OpType.Label.copy(fontWeight = FontWeight.Bold), color = p.ink)
+                                } else {
+                                    requestedVisitLines(req, info?.officeName, tz).forEach { line ->
+                                        Text(
+                                            line,
+                                            style = OpType.Label.copy(fontWeight = FontWeight.Bold),
+                                            color = p.ink,
+                                            modifier = Modifier.padding(top = 2.dp),
+                                        )
+                                    }
                                 }
                             }
-                            Text(OpFormat.durationHm(iv.optDouble("hours")), style = OpType.Label, color = p.ink2)
                         }
-                        if (i < visits.lastIndex) DividerLine()
-                    }
-                }
-                if (info != null && info.points > 0) {
-                    DividerLine()
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(if (groups.size >= 2) "Total in office" else "Hours", style = OpType.Label, color = p.ink)
-                        Text(OpFormat.durationHm(info.hours), style = OpType.Body.copy(fontWeight = FontWeight.SemiBold), color = p.ink)
-                    }
-                    Text(
-                        when {
-                            groups.size >= 2 -> {
-                                val firstStart = intervals.minOfOrNull {
-                                    runCatching { java.time.Instant.parse(it.optString("startAt")).toEpochMilli() }.getOrDefault(Long.MAX_VALUE)
-                                } ?: 0L
-                                val lastEnd = intervals.maxOfOrNull {
-                                    runCatching { java.time.Instant.parse(it.optString("endAt")).toEpochMilli() }.getOrDefault(0L)
-                                } ?: 0L
-                                val spanH = if (lastEnd > firstStart) (lastEnd - firstStart) / 3_600_000.0 else info.hours
-                                val travel = (spanH - info.hours).coerceAtLeast(0.0)
-                                "${OpFormat.durationHm(travel)} between offices is not counted. The day counts once."
-                            }
-                            intervals.size <= 1 -> "One visit day. A gap of $gapMinutes min or more starts a new visit."
-                            else -> "${intervals.size} visits, one visit day. A gap of $gapMinutes min or more starts a new visit."
-                        },
-                        style = OpType.Meta,
-                        color = p.ink3,
-                    )
-                } else if (pending == null) {
-                    Text("No visit recorded for this day.", style = OpType.Body, color = p.ink2)
-                }
-                if (decided?.status == "approved" || decided?.status == "auto_approved") {
-                    Text(
-                        if (decided?.status == "auto_approved") "Corrected by you. The original record is kept."
-                        else "Approved. The original record is kept in history.",
-                        style = OpType.Meta,
-                        color = p.ink3,
-                        modifier = Modifier.padding(top = 10.dp),
-                    )
-                }
-                if (decided?.status == "auto_approved" && !readonly) {
-                    Text(
-                        "Undo correction",
-                        textDecoration = TextDecoration.Underline,
-                        modifier = Modifier.padding(top = 10.dp).clickable {
-                            val id = decided?.id ?: return@clickable
-                            onUndo(id)
-                        },
-                        color = p.ink,
-                        style = OpType.Label,
-                    )
-                }
-                if (pending == null) {
-                    Spacer(Modifier.height(16.dp))
-                    OpSecondaryButton(
-                        if (decided?.status == "rejected") "Request again" else "Request a correction",
-                        onClick = onRequestCorrection,
-                        enabled = !readonly,
-                    )
-                    if (readonly) {
                         Text(
-                            "Not available while viewing as ${readonlyName.ifBlank { "another user" }}.",
+                            "Sent ${relativeSent(pending.createdAt)}. Not counted until approved.",
                             style = OpType.Meta,
                             color = p.ink3,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            modifier = Modifier.padding(top = 10.dp, bottom = 12.dp),
                         )
                     }
                 }
+                if (decided?.status == "rejected") {
+                    item {
+                        Text(
+                            decided.decisionNote?.takeIf { it.isNotBlank() } ?: "An admin did not approve this request.",
+                            style = OpType.Body,
+                            color = p.ink2,
+                            modifier = Modifier.padding(bottom = 12.dp),
+                        )
+                    }
+                }
+                val firstUnusual = unusual.minOrNull()
+                if (firstUnusual != null && canEdit) {
+                    item {
+                        CheckStayCard(checkStayBody(stays[firstUnusual], tz))
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+                val cleaned = info?.cleaned.orEmpty()
+                if (cleaned.isNotEmpty()) {
+                    item {
+                        CleanedNote(cleaned.size, minVisitMinutes) { showShort = true }
+                        Spacer(Modifier.height(4.dp))
+                    }
+                }
+                if (visits.isEmpty() && pending == null) {
+                    item {
+                        Text("No visit recorded for this day.", style = OpType.Body, color = p.ink2, modifier = Modifier.padding(vertical = 8.dp))
+                    }
+                }
+                stays.forEachIndexed { si, stay ->
+                    item(key = "stay-${stay.startMs}-$si") {
+                        val corrected = stay.visitIndexes.any { idx ->
+                            val src = visits[idx].source
+                            src == "correction" || (dayCorrected && src != "auto" && src != "manual")
+                        }
+                        StayRow(
+                            stay = stay,
+                            visits = visits,
+                            tone = tones[officeOrder.indexOf(stay.officeId.ifBlank { stay.officeName }).coerceIn(0, tones.lastIndex)],
+                            tz = tz,
+                            expanded = stay.startMs in expanded,
+                            selecting = selecting,
+                            selected = selected,
+                            corrected = corrected,
+                            enabled = canEdit,
+                            onTap = {
+                                if (selecting) {
+                                    toggle(stay.visitIndexes)
+                                } else if (stay.visitCount > 1) {
+                                    expanded = if (stay.startMs in expanded) expanded - stay.startMs else expanded + stay.startMs
+                                }
+                            },
+                            onLongPress = {
+                                if (selecting) {
+                                    toggle(stay.visitIndexes)
+                                } else {
+                                    selecting = true
+                                    selected = stay.visitIndexes.toSet()
+                                    options = stayTitle(stay) to stay.visitIndexes
+                                }
+                            },
+                            onMore = { options = stayTitle(stay) to stay.visitIndexes },
+                            onVisitTap = { idx -> if (selecting) toggle(listOf(idx)) },
+                            onVisitLongPress = { idx ->
+                                if (selecting) {
+                                    toggle(listOf(idx))
+                                } else {
+                                    selecting = true
+                                    selected = setOf(idx)
+                                    val v = visits[idx]
+                                    val e = if (v.open) "Still In" else OpFormat.fmtTime(Instant.ofEpochMilli(v.endMs).toString(), tz)
+                                    options = "${v.officeName}, ${OpFormat.fmtTime(Instant.ofEpochMilli(v.startMs).toString(), tz)} to $e" to listOf(idx)
+                                }
+                            },
+                        )
+                        DividerLine()
+                    }
+                }
+                if (stays.isNotEmpty()) {
+                    item {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Total for the day", style = OpType.Label.copy(fontWeight = FontWeight.SemiBold), color = p.ink)
+                            Text(
+                                stayMinutesLabel(dayTotalMinutes(stays)),
+                                style = OpType.Body.copy(fontWeight = FontWeight.SemiBold),
+                                color = p.ink,
+                            )
+                        }
+                        if (officeOrder.size >= 2) {
+                            val byOffice = LinkedHashMap<String, Int>()
+                            stays.forEach { byOffice[it.officeName] = (byOffice[it.officeName] ?: 0) + it.minutes }
+                            Text(
+                                "By office: " + byOffice.entries.joinToString(", ") { "${it.key} ${stayMinutesLabel(it.value)}" },
+                                style = OpType.Meta,
+                                color = p.ink3,
+                            )
+                            Text(
+                                "Travel between offices is not counted.",
+                                style = OpType.Meta,
+                                color = p.ink3,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+                }
+                if (decided?.status == "approved" || decided?.status == "auto_approved") {
+                    item {
+                        Text(
+                            if (decided.status == "auto_approved") "Corrected by you. The original record is kept."
+                            else "Approved. The original record is kept in history.",
+                            style = OpType.Meta,
+                            color = p.ink3,
+                            modifier = Modifier.padding(top = 10.dp),
+                        )
+                        if (decided.status == "auto_approved" && !readonly) {
+                            Text(
+                                "Undo correction",
+                                textDecoration = TextDecoration.Underline,
+                                modifier = Modifier.padding(top = 10.dp).clickable { onUndo(decided.id) },
+                                color = p.ink,
+                                style = OpType.Label,
+                            )
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
             }
+            ListScrollCue(listState, Modifier.matchParentSize())
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .navigationBarsPadding(),
+        ) {
+            if (selecting) {
+                val chosen = selected.sorted()
+                val allShort = chosen.isNotEmpty() && chosen.all { visits.getOrNull(it)?.let { v -> v.minutes < minVisitMinutes } == true }
+                SelectionBar(
+                    label = selectionLabel(chosen.size, allShort, minVisitMinutes),
+                    onMerge = {
+                        val stay = stayHoldingAll(stays, chosen)
+                        if (stay == null || stay.visitCount < 2) {
+                            Toast.makeText(
+                                ctx,
+                                "Merge works on visits at one office with no other office between them.",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            change = StayAction.Merge(chosen)
+                        }
+                    },
+                    onRemove = { if (chosen.isNotEmpty()) change = StayAction.RemoveMany(chosen) },
+                )
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when {
+                        pending != null -> OpSecondaryButton(
+                            "Cancel request",
+                            onClick = { onCancelRequest(pending.id) },
+                            enabled = !readonly,
+                            modifier = Modifier.weight(1f),
+                        )
+                        decided?.status == "rejected" -> OpSecondaryButton(
+                            "Request again",
+                            onClick = onRequestAgain,
+                            enabled = !readonly,
+                            modifier = Modifier.weight(1f),
+                        )
+                        else -> OpSecondaryButton(
+                            "Edit day",
+                            onClick = onRequestCorrection,
+                            enabled = !readonly,
+                            leadingIcon = Icons.Outlined.Edit,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    OpSecondaryButton("Close", onClick = onClose, modifier = Modifier.weight(1f))
+                }
+                if (readonly) {
+                    Text(
+                        "Not available while viewing as ${readonlyName.ifBlank { "another user" }}.",
+                        style = OpType.Meta,
+                        color = p.ink3,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                }
+            }
+        }
+    }
+    val opt = options
+    if (opt != null && canEdit) {
+        val (title, idxs) = opt
+        val office = visits.getOrNull(idxs.firstOrNull() ?: -1)?.officeName ?: "Office"
+        fun pick(next: StayAction) {
+            options = null
+            selecting = false
+            selected = emptySet()
+            change = next
+        }
+        StayOptionsSheet(
+            title = title,
+            onDismiss = { options = null },
+            onChangeTimes = { pick(StayAction.ChangeTimes(idxs, office)) },
+            onChangeOffice = { pick(StayAction.ChangeOffice(idxs)) },
+            onSplit = { pick(StayAction.Split(idxs)) },
+            onRemove = { pick(StayAction.Remove(idxs)) },
+        )
+    }
+}
+
+/** Thin scroll bar and a bottom fade while the list has more below. */
+@Composable
+private fun ListScrollCue(state: androidx.compose.foundation.lazy.LazyListState, modifier: Modifier) {
+    val p = LocalOpPalette.current
+    val canDown by remember { derivedStateOf { state.canScrollForward } }
+    val canUp by remember { derivedStateOf { state.canScrollBackward } }
+    val thumb by remember {
+        derivedStateOf {
+            val info = state.layoutInfo
+            val total = info.totalItemsCount.coerceAtLeast(1)
+            val visible = info.visibleItemsInfo.size.coerceIn(1, total)
+            val size = (visible.toFloat() / total).coerceIn(0.15f, 1f)
+            val firstSize = info.visibleItemsInfo.firstOrNull()?.size?.coerceAtLeast(1) ?: 1
+            val pos = (state.firstVisibleItemIndex + state.firstVisibleItemScrollOffset.toFloat() / firstSize) /
+                (total - visible).coerceAtLeast(1)
+            size to pos.coerceIn(0f, 1f)
+        }
+    }
+    Box(modifier) {
+        if (canDown || canUp) {
+            Canvas(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(3.dp).padding(vertical = 8.dp)) {
+                val h = size.height * thumb.first
+                val top = (size.height - h) * thumb.second
+                drawRoundRect(
+                    color = p.lineStrong,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, h),
+                    cornerRadius = CornerRadius(size.width / 2f),
+                )
+            }
+        }
+        if (canDown) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(32.dp)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, p.surface))),
+            )
         }
     }
 }
@@ -1360,6 +1640,7 @@ private fun dayMap(report: JSONObject?): Map<String, DayInfo> {
             firstIn = o.optString("firstIn").takeIf { it.isNotBlank() && it != "null" } ?: existing?.firstIn,
             lastOut = o.optString("lastOut").takeIf { it.isNotBlank() && it != "null" } ?: existing?.lastOut,
             corrected = o.optBoolean("corrected", existing?.corrected == true),
+            cleaned = parseCleaned(o.optJSONArray("cleaned")).ifEmpty { existing?.cleaned.orEmpty() },
         )
     }
     report.optJSONArray("days")?.let { arr -> for (i in 0 until arr.length()) put(arr.getJSONObject(i)) }

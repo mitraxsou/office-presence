@@ -1,5 +1,11 @@
 import { prisma } from "./db";
-import { DEFAULT_RULES, type PresenceRules } from "./visit-calculator";
+import {
+  DEFAULT_MERGE_WINDOW_MINUTES,
+  DEFAULT_MIN_VISIT_MINUTES,
+  DEFAULT_RULES,
+  type AdminSelfMode,
+  type PresenceRules,
+} from "./visit-calculator";
 
 function toRules(row: {
   gapMinutes: number;
@@ -24,6 +30,9 @@ function toRules(row: {
   allowSelfLeave?: boolean;
   allowExceptionsInClosedMonths?: boolean;
   managersDecideCorrections?: boolean;
+  minVisitMinutes?: number;
+  mergeWindowMinutes?: number;
+  adminSelfMode?: string;
 }): PresenceRules {
   return {
     gapMinutes: row.gapMinutes,
@@ -48,7 +57,37 @@ function toRules(row: {
     allowSelfLeave: row.allowSelfLeave !== false,
     allowExceptionsInClosedMonths: row.allowExceptionsInClosedMonths !== false,
     managersDecideCorrections: row.managersDecideCorrections === true,
+    minVisitMinutes: cleanMinVisitMinutes(row.minVisitMinutes) ?? DEFAULT_MIN_VISIT_MINUTES,
+    mergeWindowMinutes: cleanMergeWindowMinutes(row.mergeWindowMinutes) ?? DEFAULT_MERGE_WINDOW_MINUTES,
+    adminSelfMode: cleanAdminSelfMode(row.adminSelfMode) ?? "auto",
   };
+}
+
+/**
+ * Rules sent to phones. Adds minVisitMinutes and mergeWindowMinutes.
+ * adminSelfMode is server-only and is never sent.
+ */
+export function phonePolicy(rules: PresenceRules): Omit<PresenceRules, "adminSelfMode"> {
+  const { adminSelfMode: _serverOnly, ...rest } = rules;
+  return rest;
+}
+
+/** 1 to 30 minutes. Anything else is ignored. */
+export function cleanMinVisitMinutes(value: number | undefined): number | null {
+  if (value == null || !Number.isFinite(value)) return null;
+  const minutes = Math.floor(value);
+  return minutes >= 1 && minutes <= 30 ? minutes : null;
+}
+
+/** 0 to 120 minutes. Anything else is ignored. */
+export function cleanMergeWindowMinutes(value: number | undefined): number | null {
+  if (value == null || !Number.isFinite(value)) return null;
+  const minutes = Math.floor(value);
+  return minutes >= 0 && minutes <= 120 ? minutes : null;
+}
+
+export function cleanAdminSelfMode(value: string | undefined): AdminSelfMode | null {
+  return value === "auto" || value === "another_admin" ? value : null;
 }
 
 export async function getPolicy(): Promise<PresenceRules> {
@@ -91,8 +130,20 @@ export async function updatePolicy(
       allowSelfLeave: input.allowSelfLeave !== false,
       allowExceptionsInClosedMonths: input.allowExceptionsInClosedMonths !== false,
       managersDecideCorrections: input.managersDecideCorrections === true,
+      minVisitMinutes: cleanMinVisitMinutes(input.minVisitMinutes) ?? DEFAULT_MIN_VISIT_MINUTES,
+      mergeWindowMinutes: cleanMergeWindowMinutes(input.mergeWindowMinutes) ?? DEFAULT_MERGE_WINDOW_MINUTES,
+      adminSelfMode: cleanAdminSelfMode(input.adminSelfMode) ?? "auto",
     },
     update: {
+      ...(cleanMinVisitMinutes(input.minVisitMinutes) != null
+        ? { minVisitMinutes: cleanMinVisitMinutes(input.minVisitMinutes)! }
+        : {}),
+      ...(cleanMergeWindowMinutes(input.mergeWindowMinutes) != null
+        ? { mergeWindowMinutes: cleanMergeWindowMinutes(input.mergeWindowMinutes)! }
+        : {}),
+      ...(cleanAdminSelfMode(input.adminSelfMode) != null
+        ? { adminSelfMode: cleanAdminSelfMode(input.adminSelfMode)! }
+        : {}),
       ...(typeof input.managersDecideCorrections === "boolean"
         ? { managersDecideCorrections: input.managersDecideCorrections }
         : {}),

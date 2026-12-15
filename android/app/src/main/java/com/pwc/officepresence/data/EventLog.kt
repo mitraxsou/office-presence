@@ -7,6 +7,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+data class StoredEvent(
+    val id: String,
+    val type: String,
+    val recordedAtIso: String,
+    val lat: Double?,
+    val lng: Double?,
+    val accuracy: Double?,
+    val wifiSsid: String?,
+    val wifiBssid: String?,
+    val simulated: Boolean,
+    val officeId: String?,
+    val mock: Boolean,
+)
+
 class EventLog(context: Context) : SQLiteOpenHelper(context, "events.db", null, 4) {
     private val appContext = context.applicationContext
 
@@ -92,29 +106,59 @@ class EventLog(context: Context) : SQLiteOpenHelper(context, "events.db", null, 
         return out
     }
 
-    fun pendingBatch(limit: Int = 50): JSONArray {
+    fun pendingBatch(limit: Int = 50): JSONArray = ingestArray(pendingStored(limit))
+
+    fun pendingStored(limit: Int = 50): List<StoredEvent> = queryStored(
+        "SELECT $EVENT_COLUMNS FROM events WHERE uploaded=0 ORDER BY recorded_at ASC LIMIT ?",
+        arrayOf(limit.toString()),
+    )
+
+    /** Uploaded and queued events since [sinceIso], oldest first, for short-visit cleanup. */
+    fun recentSince(sinceIso: String, limit: Int = 2000): List<StoredEvent> = queryStored(
+        "SELECT $EVENT_COLUMNS FROM events WHERE recorded_at >= ? ORDER BY recorded_at ASC LIMIT ?",
+        arrayOf(sinceIso, limit.toString()),
+    )
+
+    fun ingestArray(events: List<StoredEvent>): JSONArray {
         val arr = JSONArray()
-        readableDatabase.rawQuery(
-            "SELECT id,type,recorded_at,lat,lng,accuracy,wifi_ssid,wifi_bssid,simulated,office_id,mock FROM events WHERE uploaded=0 ORDER BY recorded_at ASC LIMIT ?",
-            arrayOf(limit.toString()),
-        ).use { c ->
-            while (c.moveToNext()) {
-                val o = JSONObject()
-                o.put("clientEventId", c.getString(0))
-                o.put("type", c.getString(1))
-                o.put("at", c.getString(2))
-                if (!c.isNull(3)) o.put("lat", c.getDouble(3))
-                if (!c.isNull(4)) o.put("lng", c.getDouble(4))
-                if (!c.isNull(5)) o.put("accuracyMeters", c.getDouble(5))
-                if (!c.isNull(6)) o.put("wifiSsid", c.getString(6))
-                if (!c.isNull(7)) o.put("wifiBssid", c.getString(7))
-                o.put("simulated", c.getInt(8) == 1)
-                if (!c.isNull(9)) o.put("officeLocationId", c.getString(9))
-                o.put("mock", c.getInt(10) == 1)
-                arr.put(o)
-            }
+        for (event in events) {
+            val o = JSONObject()
+            o.put("clientEventId", event.id)
+            o.put("type", event.type)
+            o.put("at", event.recordedAtIso)
+            if (event.lat != null) o.put("lat", event.lat)
+            if (event.lng != null) o.put("lng", event.lng)
+            if (event.accuracy != null) o.put("accuracyMeters", event.accuracy)
+            if (event.wifiSsid != null) o.put("wifiSsid", event.wifiSsid)
+            if (event.wifiBssid != null) o.put("wifiBssid", event.wifiBssid)
+            o.put("simulated", event.simulated)
+            if (event.officeId != null) o.put("officeLocationId", event.officeId)
+            o.put("mock", event.mock)
+            arr.put(o)
         }
         return arr
+    }
+
+    private fun queryStored(sql: String, args: Array<String>): List<StoredEvent> {
+        val out = mutableListOf<StoredEvent>()
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                out += StoredEvent(
+                    id = c.getString(0),
+                    type = c.getString(1),
+                    recordedAtIso = c.getString(2),
+                    lat = if (c.isNull(3)) null else c.getDouble(3),
+                    lng = if (c.isNull(4)) null else c.getDouble(4),
+                    accuracy = if (c.isNull(5)) null else c.getDouble(5),
+                    wifiSsid = if (c.isNull(6)) null else c.getString(6),
+                    wifiBssid = if (c.isNull(7)) null else c.getString(7),
+                    simulated = c.getInt(8) == 1,
+                    officeId = if (c.isNull(9)) null else c.getString(9),
+                    mock = c.getInt(10) == 1,
+                )
+            }
+        }
+        return out
     }
 
     fun pendingCount(): Int =
@@ -140,6 +184,11 @@ class EventLog(context: Context) : SQLiteOpenHelper(context, "events.db", null, 
 
     fun clearQueue() {
         writableDatabase.execSQL("DELETE FROM events WHERE uploaded=0")
+    }
+
+    companion object {
+        private const val EVENT_COLUMNS =
+            "id,type,recorded_at,lat,lng,accuracy,wifi_ssid,wifi_bssid,simulated,office_id,mock"
     }
 
     fun recent(limit: Int = 30): List<String> {

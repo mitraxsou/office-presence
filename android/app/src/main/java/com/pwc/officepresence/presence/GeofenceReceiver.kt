@@ -21,6 +21,23 @@ class GeofenceReceiver : BroadcastReceiver() {
         val offices = repo.prefs().offices().associateBy { it.id }
         val loc = event.triggeringLocation
         val ids = event.triggeringGeofences?.map { it.requestId }.orEmpty()
+        val best = ids.mapNotNull { offices[it] }.maxByOrNull { it.pointsPerVisitDay }
+        val prefs = repo.prefs()
+        // Coarse or missing fixes still do not count as a leave.
+        val coarseExit = type == "exit" && (loc == null || loc.accuracy >= 15f)
+        if (type == "exit" && !coarseExit) {
+            val officeId = best?.id ?: ids.firstOrNull { offices.containsKey(it) }.orEmpty()
+            ExitDebounce.schedule(
+                context,
+                officeId = officeId,
+                atMs = System.currentTimeMillis(),
+                lat = loc?.latitude,
+                lng = loc?.longitude,
+                accuracy = loc?.accuracy?.toDouble(),
+                mock = LocationFlags.isMock(loc),
+            )
+            return
+        }
         for (id in ids.ifEmpty { listOf<String?>(null) }) {
             repo.recordLocal(
                 type = type,
@@ -31,10 +48,9 @@ class GeofenceReceiver : BroadcastReceiver() {
                 mock = LocationFlags.isMock(loc),
             )
         }
-        val best = ids.mapNotNull { offices[it] }.maxByOrNull { it.pointsPerVisitDay }
-        val prefs = repo.prefs()
-        val coarseExit = type == "exit" && (loc == null || loc.accuracy >= 15f)
         if (type == "enter") {
+            prefs.lastInsideFixAtMs = System.currentTimeMillis()
+            ExitDebounce.cancel(context)
             // Skip duplicate enter when we already track this office (e.g. after re-register).
             if (best != null && prefs.lastSampleOfficeId != best.id) {
                 Notifier.officeEntered(context, best.displayName, best.pointsPerVisitDay)
@@ -48,15 +64,6 @@ class GeofenceReceiver : BroadcastReceiver() {
             PresenceService.start(context)
             // The server ignores an enter without coordinates. Get a real fix right away.
             if (loc == null) ArrivalDetect.forceNow(context)
-        } else if (!coarseExit) {
-            val name = best?.displayName
-                ?: prefs.cachedOfficeName.takeIf { it.isNotBlank() }
-                ?: prefs.lastOfficeName.takeIf { it.isNotBlank() }
-                ?: "office"
-            Notifier.officeLeft(context, name)
-            prefs.lastSampleOfficeId = ""
-            LiveStatus.publish(LiveStatus.Reading(false, null, null, System.currentTimeMillis()))
-            PresenceService.stop(context)
         }
         val pending = goAsync()
         Thread {

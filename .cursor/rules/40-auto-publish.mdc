@@ -1,0 +1,13 @@
+---
+description: Publish web changes to Vercel and ship tester APKs without asking. Steps in the office-presence-auto-publish skill.
+alwaysApply: true
+---
+
+# Auto-publish
+
+1. After any change under `web/`, publish it: run `vercel --prod --yes` from `web/`. Do not ask first and do not wait for a "publish" message.
+2. After a phone feature or fix that testers should install, ship a new signed APK (version bump, release notes, same signing key, aapt check, hosted files, download page, living-doc line), then publish the same way.
+
+Skip only when the user explicitly says not to publish, or when the web typecheck fails (fix it first, then publish). Never curl the deployed host or connect to the production database from this laptop. Never print secrets. Only this repo.
+
+Follow `.cursor/skills/auto-publish/SKILL.md` for the steps.
