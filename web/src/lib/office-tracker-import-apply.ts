@@ -1,6 +1,7 @@
 import { prisma } from "./db";
 import { recomputeUserPresence } from "./presence";
 import { dayKeyInTz } from "./visit-calculator";
+import { ADMIN_DAY_DELETE_PREFIX, type AdminDayDeleteWindow } from "./ingest-deleted-day";
 import {
   OFFICE_TRACKER_SYNC_AUDIT_ACTION,
   parseOfficeTrackerCsv,
@@ -64,11 +65,6 @@ export async function runOfficeTrackerImport(args: {
   csv: string;
   dryRun: boolean;
   now?: Date;
-  /**
-   * Emails to skip entirely. The manual CSV import omits this.
-   * An empty list plans the same days as omitting it.
-   */
-  skipEmails?: Iterable<string>;
   /** Defaults to import.office_tracker. The daily sync passes import.office_tracker_sync. */
   auditAction?: string;
 }): Promise<OfficeTrackerImportReport> {
@@ -117,13 +113,30 @@ export async function runOfficeTrackerImport(args: {
     visitsByUserId.set(v.userId, list);
   }
 
+  // Days an admin deleted stay deleted: never re-add them from the Tracker export.
+  const deleteRows = dbUsers.length
+    ? await prisma.visitExclusion.findMany({
+        where: {
+          userId: { in: dbUsers.map((u) => u.id) },
+          reason: { startsWith: ADMIN_DAY_DELETE_PREFIX },
+        },
+        select: { userId: true, startAt: true, endAt: true },
+      })
+    : [];
+  const adminDeletedWindowsByUserId = new Map<string, AdminDayDeleteWindow[]>();
+  for (const row of deleteRows) {
+    const list = adminDeletedWindowsByUserId.get(row.userId) ?? [];
+    list.push({ startMs: row.startAt.getTime(), endMs: row.endAt.getTime() });
+    adminDeletedWindowsByUserId.set(row.userId, list);
+  }
+
   const plan = planOfficeTrackerImport({
     rows: parsed.rows,
     existingUsers,
     visitsByUserId,
     fallbackOfficeId: fallbackOffice.id,
     now,
-    skipEmails: args.skipEmails,
+    adminDeletedWindowsByUserId,
   });
 
   const report: OfficeTrackerImportReport = {
@@ -228,7 +241,7 @@ export async function runOfficeTrackerImport(args: {
         ...(syncAudit
           ? {
               dayKey: dayKeyInTz(now, "Asia/Kolkata"),
-              usersSkippedAppActive: plan.counts.usersSkippedAppActive ?? 0,
+              daysSkippedAdminDeleted: plan.counts.daysSkippedAdminDeleted,
             }
           : {}),
       },

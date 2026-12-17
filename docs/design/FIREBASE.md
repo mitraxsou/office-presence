@@ -156,7 +156,7 @@ Header: `Authorization: Bearer <CRON_SECRET>`
 
 ## Office Tracker daily sync
 
-People without an active phone get missing visit days from Office Tracker. People whose phone app has checked in are left alone. This is a separate URL. Do not call it from presence-ping or correction-digest.
+Everyone gets missing visit days from Office Tracker, including people whose phone app has checked in. A day that already has a visit is skipped. A day an admin deleted stays deleted. This is a separate URL. Do not call it from presence-ping or correction-digest.
 
 - **API:** `GET|POST /api/cron/office-tracker-sync` with `Authorization: Bearer CRON_SECRET` (or `?secret=`).
 - **Tracker:** fetches `OFFICE_TRACKER_SYNC_URL` (default `https://office-tracker-theta.vercel.app/api/cron/presence-backfill`) with `Authorization: Bearer OFFICE_TRACKER_SYNC_SECRET`. That secret must match the tracker `PRESENCE_SYNC_SECRET`. If it is missing, the sync writes nothing.

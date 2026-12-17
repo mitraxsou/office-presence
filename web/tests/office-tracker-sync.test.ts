@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   deviceFindMany: vi.fn(),
   visitCreateMany: vi.fn(),
   visitFindMany: vi.fn(),
+  exclusionFindMany: vi.fn(),
   userFindMany: vi.fn(),
   userCreate: vi.fn(),
   userUpdateMany: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock("@/lib/db", () => ({
     auditLog: { findFirst: mocks.auditFindFirst, create: mocks.auditCreate },
     deviceToken: { findMany: mocks.deviceFindMany },
     visit: { createMany: mocks.visitCreateMany, findMany: mocks.visitFindMany },
+    visitExclusion: { findMany: mocks.exclusionFindMany },
     user: { findMany: mocks.userFindMany, create: mocks.userCreate, updateMany: mocks.userUpdateMany },
     officeLocation: { findMany: mocks.officeFindMany },
   },
@@ -76,6 +78,7 @@ beforeEach(() => {
   mocks.officeFindMany.mockResolvedValue([{ id: "egl-1", name: "EGL", pointsPerVisitDay: 1 }]);
   mocks.userFindMany.mockResolvedValue([]);
   mocks.visitFindMany.mockResolvedValue([]);
+  mocks.exclusionFindMany.mockResolvedValue([]);
   mocks.userCreate.mockImplementation(async ({ data }: { data: { email: string } }) => ({
     id: `user-${data.email}`,
   }));
@@ -130,8 +133,8 @@ describe("office tracker sync cron", () => {
       afterJson: {
         dayKey: today,
         visitsInserted: 7,
-        usersSkippedAppActive: 3,
-        counts: { daysToInsert: 7, usersSkippedAppActive: 3 },
+        usersSkippedAppActive: 3, // old audit rows still carry this; it is ignored
+        counts: { daysToInsert: 7, daysSkippedAdminDeleted: 2 },
       },
     });
 
@@ -141,7 +144,8 @@ describe("office tracker sync cron", () => {
     expect(body.alreadySynced).toBe(true);
     expect(body.dayKey).toBe(today);
     expect(body.visitsInserted).toBe(7);
-    expect(body.usersSkippedAppActive).toBe(3);
+    expect(body.daysSkippedAdminDeleted).toBe(2);
+    expect(body).not.toHaveProperty("usersSkippedAppActive");
     expect(body.previous.visitsInserted).toBe(7);
 
     delete process.env.OFFICE_TRACKER_SYNC_SECRET;
@@ -206,15 +210,44 @@ describe("office tracker sync cron", () => {
     expect(mocks.userCreate).not.toHaveBeenCalled();
   });
 
-  it("pulls the CSV with the tracker secret and skips only active app users", async () => {
+  it("pulls the CSV with the tracker secret, fills missing days for app users too, and skips visit days and admin-deleted days", async () => {
     const csv = [
       HEADER,
       csvRow("active.app@pwc.com", "2020-01-06"),
       csvRow("active.app@pwc.com", "2020-01-07"),
+      csvRow("active.app@pwc.com", "2020-01-08"),
       csvRow("other.person@pwc.com", "2020-01-06"),
     ].join("\n");
     fetchMock.mockResolvedValue(new Response(csv, { status: 200, headers: { "content-type": "text/csv" } }));
+    // An installed, checked-in phone app must not exclude this person any more.
     mocks.deviceFindMany.mockResolvedValue([{ user: { email: "Active.App@pwc.com" } }]);
+    mocks.userFindMany.mockResolvedValue([
+      {
+        id: "u-active",
+        email: "active.app@pwc.com",
+        role: "user",
+        timezone: "Asia/Kolkata",
+        homeOfficeId: "home-1",
+        deactivatedAt: null,
+      },
+    ]);
+    // 2020-01-06 already has a phone visit.
+    mocks.visitFindMany.mockResolvedValue([
+      {
+        userId: "u-active",
+        startAt: new Date("2020-01-06T04:00:00Z"),
+        endAt: new Date("2020-01-06T06:00:00Z"),
+        reason: null,
+      },
+    ]);
+    // 2020-01-07 (Asia/Kolkata) was deleted by an admin.
+    mocks.exclusionFindMany.mockResolvedValue([
+      {
+        userId: "u-active",
+        startAt: new Date("2020-01-06T18:30:00Z"),
+        endAt: new Date("2020-01-07T18:30:00Z"),
+      },
+    ]);
 
     const res = await POST(authed());
     expect(res.status).toBe(200);
@@ -222,9 +255,16 @@ describe("office tracker sync cron", () => {
     expect(body.ok).toBe(true);
     expect(body.alreadySynced).toBe(false);
     expect(body.dayKey).toBe(kolkataToday());
-    expect(body.applied.visitsInserted).toBe(1);
-    expect(body.counts.usersSkippedAppActive).toBe(1);
-    expect(body.counts.daysSkippedAppActive).toBe(2);
+    expect(body.applied.visitsInserted).toBe(2);
+    expect(body.counts.daysToInsert).toBe(2);
+    expect(body.counts.daysSkippedHasVisit).toBe(1);
+    expect(body.counts.daysSkippedAdminDeleted).toBe(1);
+    expect(body.counts.usersSkipped).toBe(0);
+    expect(body.counts).not.toHaveProperty("usersSkippedAppActive");
+    expect(mocks.exclusionFindMany).toHaveBeenCalledWith({
+      where: { userId: { in: ["u-active"] }, reason: { startsWith: "Admin day delete:" } },
+      select: { userId: true, startAt: true, endAt: true },
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
@@ -234,10 +274,7 @@ describe("office tracker sync cron", () => {
         headers: { Authorization: "Bearer tracker-secret" },
       }),
     );
-    expect(mocks.deviceFindMany).toHaveBeenCalledWith({
-      where: { revokedAt: null, lastSeenAt: { not: null } },
-      select: { user: { select: { email: true } } },
-    });
+    expect(mocks.deviceFindMany).not.toHaveBeenCalled();
     expect(mocks.userCreate).toHaveBeenCalledTimes(1);
     expect(mocks.userCreate.mock.calls[0][0].data.email).toBe("other.person@pwc.com");
 
@@ -249,20 +286,36 @@ describe("office tracker sync cron", () => {
     }>;
     expect(inserted).toEqual([
       expect.objectContaining({
+        userId: "u-active",
+        editedBy: null,
+        source: "admin",
+        reason: "office-tracker-backfill:2020-01-08",
+      }),
+      expect.objectContaining({
         userId: "user-other.person@pwc.com",
         editedBy: null,
         source: "admin",
         reason: "office-tracker-backfill:2020-01-06",
       }),
     ]);
+    expect(mocks.recompute).toHaveBeenCalledWith("u-active", { flushAlerts: false });
     expect(mocks.recompute).toHaveBeenCalledWith("user-other.person@pwc.com", { flushAlerts: false });
 
     const audit = mocks.auditCreate.mock.calls[0][0].data;
     expect(audit.actorId).toBeNull();
     expect(audit.action).toBe("import.office_tracker_sync");
     expect(audit.afterJson.dayKey).toBe(kolkataToday());
-    expect(audit.afterJson.usersSkippedAppActive).toBe(1);
-    expect(audit.afterJson.visitsInserted).toBe(1);
+    expect(audit.afterJson.visitsInserted).toBe(2);
+    expect(audit.afterJson.daysSkippedAdminDeleted).toBe(1);
+    expect(audit.afterJson).not.toHaveProperty("usersSkippedAppActive");
+  });
+
+  it("the sync route no longer reads device tokens or skips by app activity", () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, "../src/app/api/cron/office-tracker-sync/route.ts"),
+      "utf8",
+    );
+    expect(src).not.toMatch(/emailsWithActiveApp|skipEmails|deviceToken/);
   });
 
   it("uses OFFICE_TRACKER_SYNC_URL when it is set", async () => {

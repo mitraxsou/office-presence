@@ -17,6 +17,7 @@ type Counts = {
   daysSkippedHasVisit: number;
   daysSkippedTodayOrLater: number;
   daysDuplicateInCsv: number;
+  daysSkippedAdminDeleted?: number;
 };
 
 type Report = {
@@ -129,7 +130,7 @@ function Result({ report }: { report: Report }) {
       </p>
       <p className="op-meta-row">
         {report.office ? `${report.office.name}, ${report.office.pointsPerVisitDay} points per day. ` : ""}
-        New users {c.usersToCreate}. Matched {c.usersMatched}. Skipped users {c.usersSkipped}. Days to add {c.daysToInsert}. Already imported {c.daysSkippedAlreadyImported}. Already has a visit {c.daysSkippedHasVisit}. Today or later {c.daysSkippedTodayOrLater}.
+        New users {c.usersToCreate}. Matched {c.usersMatched}. Skipped users {c.usersSkipped}. Days to add {c.daysToInsert}. Already imported {c.daysSkippedAlreadyImported}. Already has a visit {c.daysSkippedHasVisit}. Deleted by an admin {c.daysSkippedAdminDeleted ?? 0}. Today or later {c.daysSkippedTodayOrLater}.
       </p>
       {report.applied && report.applied.errors.length > 0 ? (
         <ul>

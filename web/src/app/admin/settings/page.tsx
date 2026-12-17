@@ -17,7 +17,6 @@ function lastAutomaticSync(row: { createdAt: Date; afterJson: unknown } | null):
   return {
     dateLabel: summary.dayKey ?? dayKeyInTz(row.createdAt, "Asia/Kolkata"),
     daysAdded: summary.daysAdded,
-    usersSkippedAppActive: summary.usersSkippedAppActive,
   };
 }
 
