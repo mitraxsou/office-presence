@@ -251,6 +251,21 @@ export type RecomputeOpts = {
 };
 
 /**
+ * Office id for live status. A fence match wins. Otherwise the id claimed on the
+ * event is kept only while that office is still active, so a deleted or
+ * deactivated office never shows In. Past visits and points are unaffected.
+ */
+export function liveOfficeId(
+  matched: { id?: string } | null,
+  claimedId: string | null | undefined,
+  active: { id?: string }[],
+): string | null {
+  if (matched?.id) return matched.id;
+  if (claimedId && active.some((o) => o.id === claimedId)) return claimedId;
+  return null;
+}
+
+/**
  * Cheap live status update from the latest evidence without rewriting month visits.
  * Used for sample-only ingest to cut Vercel Hobby CPU.
  */
@@ -279,7 +294,7 @@ export async function touchStatusFromLatestEvidence(userId: string) {
           ? matchNearestOffice(latest.latitude, latest.longitude, latest.accuracyMeters, active, rules)
           : null;
       // Samples outside every fence (or weak fixes) must not keep a stuck In / Unknown office.
-      officeLocationId = matched?.id ?? latest.officeLocationId ?? null;
+      officeLocationId = liveOfficeId(matched, latest.officeLocationId, active);
       inOffice = officeLocationId != null;
       if (inOffice) {
         if (!existing?.inOffice || existing.officeLocationId !== officeLocationId) {
@@ -432,7 +447,7 @@ export async function recomputeUserPresence(userId: string, opts: RecomputeOpts 
         latest.latitude != null && latest.longitude != null
           ? matchNearestOffice(latest.latitude, latest.longitude, latest.accuracyMeters, active, rules)
           : null;
-      officeLocationId = matched?.id ?? latest.officeLocationId ?? null;
+      officeLocationId = liveOfficeId(matched, latest.officeLocationId, active);
       inOffice = officeLocationId != null;
       if (inOffice) {
         sinceAt = continuousStart(result.visits, latest.recordedAt.getTime(), timezone);
