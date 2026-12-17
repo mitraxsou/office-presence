@@ -6,8 +6,8 @@
 | Components | Android app (`com.pwc.officepresence`, Kotlin + Jetpack Compose) and Web app + API (Next.js App Router, Prisma, hosted on Vercel) |
 | Production web | `https://office-presence-psi.vercel.app` (hard-coded in two places, see Gaps) |
 | Current releases | Android 2.1.0 (versionCode 16). Web package `office-presence-web` 0.1.0 |
-| Doc version | 1.17 |
-| Last reviewed against code | 18 Nov 2026 (Android and web sources up to 16 Nov 2026, plus `schema.prisma`, `build.gradle.kts`, `package.json`) |
+| Doc version | 1.18 |
+| Last reviewed against code | 17 Dec 2026 (Office Tracker sync). Earlier review 18 Nov 2026. |
 | Owner | _fill in_ |
 
 > **How to use this document.** Part A explains the product in plain language. Part B is the user guide, Part C the admin guide, Part D the developer guide. Part E lists known gaps. Part F is the roadmap. Part G explains how to keep this file current. When a section changes, update it and add a line to the Change log at the bottom.
@@ -33,7 +33,7 @@
 
 Office Presence records when an employee is physically at a PwC office, using the phone's location, and turns that into **office points** for the month. Each person has a monthly points target set by the admin (default 8). Employees see their status, month and year on the phone and the website. Admins see a live roster, approve corrections, manage users and offices, and set the rules.
 
-For people who have not installed the phone app, visits are back-filled once a day from a separate system called **Office Tracker**.
+A nightly job fills missing office days from a separate system called **Office Tracker**. Everyone gets those days, including people who use the phone app. A day that already has a visit is left as it is. A day an admin deleted stays deleted.
 
 ## A2. Glossary
 
@@ -562,7 +562,7 @@ The lock is checked before any bcrypt work. Success clears the email failure key
 | `/api/cron/presence-ping` | Every ~60 min, Mon to Fri | FCM `presence_check` inside 09:00 to 19:00 policy time. The first call of that window also sends `app_update` to phones still on an older version (once that day). |
 | `/api/cron/app-update` | Optional, any day | Same daily `app_update` reminder. Use it to cover days the presence ping does not run. |
 | `/api/cron/correction-digest` | Hourly is fine; acts only at 09:00 IST once per day | Teams digest to admins |
-| `/api/cron/office-tracker-sync` | Nightly just after midnight IST (GitHub Actions `office-tracker-sync.yml`, cron `30 18 * * *` UTC). A second step calls Tracker `/api/cron/presence-import` and continues on error. | Pull Office Tracker CSV, import for people without an active phone |
+| `/api/cron/office-tracker-sync` | Nightly just after midnight IST (GitHub Actions `office-tracker-sync.yml`, cron `30 18 * * *` UTC). A second step calls Tracker `/api/cron/presence-import` and continues on error. Manual run can pass `force` so `?force=1` is sent. | Pull Office Tracker CSV and add days this app has no visit for. Anyone, including people with the phone app, gets missing days. Days with a visit and days an admin deleted (`Admin day delete:`) are skipped |
 | `/api/cron/retention` | Daily (header only, no `?secret=`) | Clear coordinates and Wi-Fi on events older than `rawLocationRetentionDays` (batches of 5000), delete OTP codes older than 24 hours, idle unlocked `AuthThrottle` rows, view-as sessions ended over 180 days ago. Audits `privacy.retention` |
 
 The cron schedule lives outside this repo (external caller). Record it here: _fill in_.
@@ -745,7 +745,7 @@ Priority: **P0** fix before wider rollout, **P1** visible bug or mismatch, **P2*
 
 | # | Gap | Notes |
 |---|---|---|
-| P2-1 | **No iOS app.** The server already accepts `platform: "ios"`. | Office Tracker back-fill covers non-app users for now. |
+| P2-1 | **No iOS app.** The server already accepts `platform: "ios"`. | Office Tracker still fills missing visit days for everyone, including people with no phone app. |
 | P2-2 | **Fixed 17 Nov 2026 (A6; admin pages, My month and phone Month markers, self leave, HR exception notice).** **No leave or holiday records, and no HR exceptions.** The target stays 8 points for everyone every month (business rule: no pro-rating). Leave and holidays should be recorded for information only. HR needs to grant exceptions for a day, several days or a month, where each covered working day counts the points of the person's home office (for example Pune 4, Bengaluru 1). | See CURSOR_FIX_PLAN Prompts 9 and 10. |
 | P2-3 | No teams, managers or groups. Colleagues is org wide; no manager view. | Fixed (1.15): teams, `User.managerId`, manager pages `/team*`, admin Teams page and CSV import. Scope is direct reports and teams led, not the whole tree. |
 | P2-4 | No onboarding wizard (permissions, battery, consent) in one flow. | |
@@ -839,3 +839,4 @@ Keep the existing style: short plain sentences, tables for reference, no em dash
 | 17 Nov 2026 | 1.15 | Prompt 12: teams and manager view. Migration `20261117070000_teams_managers` adds `Team`, `User.managerId` and `teamId` (set null, indexed) and Policy `managersDecideCorrections` (false). New `lib/team-scope.ts` (direct reports plus teams led, not the whole tree), `lib/team-view.ts` (allow-listed payloads: no coordinates, hours, device names, Wi-Fi or HR reasons), `lib/team-import.ts`. Admin: `/admin/teams`, Users drawer Team and Manager (loop blocked), Import managers and teams (dry run), Roster and Reports team and manager filters, Rules switch. Managers: `/team`, `/team/[userId]` (read only), `/team/corrections` (Approve, Not approved with note; never own), `/api/team/*`. Sync adds `user.isManager` and `team`; phone You → My team. Privacy notice "Who can see it" updated (raise the notice version after rollout). C5 added. P2-3 fixed. Tests: `tests/team.test.ts`, `MyTeamCopyTest.kt`. | Cursor |
 | 18 Nov 2026 | 1.16 | App update reminder. Phones on an older version get `app_update` once each weekday (presence ping, and `/api/cron/app-update` for other days). Migration `20261118000000_app_update_reminder` adds `DeviceToken.updateRemindedOn`. Opening the app asks to open the download page, and the phone also reminds once a day if the push did not. Files: `lib/app-update.ts`, `lib/firebase-admin.ts`, `api/cron/presence-ping`, `api/cron/app-update`, `schema.prisma`, `AppUpdateCheck.kt`, `AppUpdateWorker.kt`, `ShellActivity.kt`, `Notifier.kt`, `OfficeFirebaseMessagingService.kt`, `PresenceRepository.kt`, `AppPrefs.kt`, `SettingsClient.tsx`. | Cursor |
 | 17 Dec 2026 | 1.17 | Nightly Office Tracker sync now runs just after midnight IST and continues if the reverse Tracker import is missing. Tracker production serves /api/cron/presence-backfill. The 17 Dec pull returned HTTP 200 and inserted 107 visits. People with an active phone are still skipped (3 people, 62 days), including soumitra.m.mandal. The GitHub repo secret PRESENCE_SYNC_SECRET is not set. No migration. Files: `.github/workflows/office-tracker-sync.yml`. | Cursor |
+| 17 Dec 2026 | 1.18 | Nightly Office Tracker pull no longer skips people who have the phone app. It still skips a day that already has a visit, and a day an admin deleted (`Admin day delete:`). The settings line no longer says users were skipped because the app is active. Manual workflow run can pass force. No migration. Files: `web/src/app/api/cron/office-tracker-sync/route.ts`, `web/src/lib/office-tracker-import.ts`, `web/src/lib/office-tracker-import-apply.ts`, `web/src/lib/office-tracker-sync-status.ts`, `web/src/lib/ingest-deleted-day.ts`, `web/src/app/admin/settings/page.tsx`, `web/src/app/admin/settings/ImportCard.tsx`, `web/tests/office-tracker-import.test.ts`, `web/tests/office-tracker-sync.test.ts`, `.github/workflows/office-tracker-sync.yml`. | Cursor |

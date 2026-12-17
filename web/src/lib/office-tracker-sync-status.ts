@@ -2,16 +2,18 @@
 export type OfficeTrackerSyncCard = {
   dateLabel: string;
   daysAdded: number;
-  usersSkippedAppActive: number;
 };
 
 export const OFFICE_TRACKER_SYNC_EMPTY_LABEL = "No automatic sync yet.";
 
-/** Read the last import.office_tracker_sync audit payload. */
+/**
+ * Read the last import.office_tracker_sync audit payload.
+ * Older rows also carry usersSkippedAppActive; it is ignored now (nobody is skipped for having the app).
+ */
 export function readOfficeTrackerSyncAudit(afterJson: unknown): {
   dayKey: string | null;
   daysAdded: number;
-  usersSkippedAppActive: number;
+  daysSkippedAdminDeleted: number;
 } {
   const after =
     afterJson && typeof afterJson === "object" && !Array.isArray(afterJson)
@@ -23,20 +25,16 @@ export function readOfficeTrackerSyncAudit(afterJson: unknown): {
       : {};
   const dayKey = typeof after.dayKey === "string" ? after.dayKey : null;
   const daysAdded = typeof after.visitsInserted === "number" ? after.visitsInserted : 0;
-  const usersSkippedAppActive =
-    typeof after.usersSkippedAppActive === "number"
-      ? after.usersSkippedAppActive
-      : typeof counts.usersSkippedAppActive === "number"
-        ? counts.usersSkippedAppActive
+  const daysSkippedAdminDeleted =
+    typeof after.daysSkippedAdminDeleted === "number"
+      ? after.daysSkippedAdminDeleted
+      : typeof counts.daysSkippedAdminDeleted === "number"
+        ? counts.daysSkippedAdminDeleted
         : 0;
-  return { dayKey, daysAdded, usersSkippedAppActive };
+  return { dayKey, daysAdded, daysSkippedAdminDeleted };
 }
 
 export function formatOfficeTrackerSyncStatus(status: OfficeTrackerSyncCard): string {
   const days = status.daysAdded === 1 ? "1 day added" : `${status.daysAdded} days added`;
-  const users =
-    status.usersSkippedAppActive === 1
-      ? "1 user skipped because the app is active"
-      : `${status.usersSkippedAppActive} users skipped because the app is active`;
-  return `Last automatic sync: ${status.dateLabel}. ${days}. ${users}.`;
+  return `Last automatic sync: ${status.dateLabel}. ${days}.`;
 }

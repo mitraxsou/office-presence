@@ -5,6 +5,12 @@ on:
     # Just after midnight Asia/Kolkata every day (18:30 UTC the day before).
     - cron: "30 18 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Run again even if today already synced"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   sync:
@@ -19,9 +25,13 @@ jobs:
             echo "Repository secret CRON_SECRET is not set"
             exit 1
           fi
+          url="https://office-presence-psi.vercel.app/api/cron/office-tracker-sync"
+          if [ "${{ inputs.force }}" = "true" ]; then
+            url="${url}?force=1"
+          fi
           status=$(curl -sS -o response.json -w "%{http_code}" --max-time 280 \
             -H "Authorization: Bearer $CRON_SECRET" \
-            "https://office-presence-psi.vercel.app/api/cron/office-tracker-sync")
+            "$url")
           echo "HTTP $status"
           cat response.json
           echo
