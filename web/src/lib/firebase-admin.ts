@@ -1,7 +1,12 @@
 import { cert, getApps, initializeApp, type App } from "firebase-admin/app";
 import { getMessaging } from "firebase-admin/messaging";
 import { prisma } from "@/lib/db";
-import { downloadPageUrl, shouldNotifyAppUpdate, shouldSendDailyAppUpdate } from "@/lib/app-update";
+import {
+  downloadPageUrl,
+  planNudge,
+  shouldNotifyAppUpdate,
+  shouldSendDailyAppUpdate,
+} from "@/lib/app-update";
 import { dayKeyInTz } from "@/lib/visit-calculator";
 
 function adminApp(): App | null {
@@ -39,6 +44,7 @@ function isStaleToken(code: string): boolean {
 async function sendData(
   tokens: string[],
   data: Record<string, string>,
+  notification?: { title: string; body: string },
 ): Promise<{ sent: number; stale: string[]; ok: string[] }> {
   const app = adminApp();
   if (!app || tokens.length === 0) return { sent: 0, stale: [], ok: [] };
@@ -51,6 +57,9 @@ async function sendData(
     const res = await messaging.sendEachForMulticast({
       tokens: batch,
       data,
+      // A notification payload is shown by the system when the app is in the background,
+      // so a reminder needs no phone code.
+      ...(notification ? { notification } : {}),
       android: { priority: "high" },
     });
     sent += res.successCount;
@@ -284,6 +293,56 @@ export async function sendCorrectionDecided(
   const res = await sendData(tokens, { type: "correction_decided", ...payload });
   await clearStale(res.stale, userId);
   return { sent: res.sent, skipped: false };
+}
+
+export type NudgeResult =
+  | { status: "sent"; kind: "open" | "update"; link: string }
+  | { status: "app_missing"; link: string }
+  | { status: "no_phone"; link: string }
+  | { status: "unavailable"; link: string };
+
+/**
+ * Admin "Send reminder". Current phones get "open the app". Older phones get the update push
+ * with the download link. A phone whose FCM token is gone (uninstalled or data cleared) cannot
+ * be reached by push, so the admin sends the link another way.
+ */
+export async function sendNudgeToUser(userId: string): Promise<NudgeResult> {
+  const link = downloadPageUrl();
+  if (!adminApp()) return { status: "unavailable", link };
+
+  const policy = await prisma.policy.findUnique({
+    where: { id: 1 },
+    select: { appVersionCode: true, appVersionName: true },
+  });
+  const devices = await prisma.deviceToken.findMany({
+    where: { userId, revokedAt: null },
+    select: { fcmToken: true, appVersionCode: true },
+  });
+  if (devices.length === 0) return { status: "no_phone", link };
+
+  const plan = planNudge(devices, policy?.appVersionCode ?? 0);
+  if (plan.openTokens.length + plan.updateTokens.length === 0) return { status: "app_missing", link };
+
+  const updateRes = plan.updateTokens.length
+    ? await sendData(plan.updateTokens, {
+        type: "app_update",
+        url: link,
+        versionCode: String(policy?.appVersionCode ?? 0),
+        versionName: policy?.appVersionName ?? "",
+      })
+    : { sent: 0, stale: [] as string[], ok: [] as string[] };
+  const openRes = plan.openTokens.length
+    ? await sendData(
+        plan.openTokens,
+        { type: "nudge" },
+        { title: "Office Presence", body: "Open the app to keep your office days up to date." },
+      )
+    : { sent: 0, stale: [] as string[], ok: [] as string[] };
+
+  await clearStale([...updateRes.stale, ...openRes.stale], userId);
+  if (updateRes.sent > 0) return { status: "sent", kind: "update", link };
+  if (openRes.sent > 0) return { status: "sent", kind: "open", link };
+  return { status: "app_missing", link };
 }
 
 /** Push helpers that must not fail the caller. */

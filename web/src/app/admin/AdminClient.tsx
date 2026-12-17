@@ -103,6 +103,28 @@ async function adminSetPresence(opts: {
   }
 }
 
+async function adminNudge(userId: string): Promise<{
+  ok: boolean;
+  error?: string;
+  status?: string;
+  kind?: string;
+  link?: string;
+}> {
+  try {
+    const res = await fetch(`/api/admin/users/${userId}/nudge`, { method: "POST" });
+    const json = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      status?: string;
+      kind?: string;
+      link?: string;
+    };
+    if (!res.ok) return { ok: false, error: json.error || `Request failed (${res.status})` };
+    return { ok: true, status: json.status, kind: json.kind, link: json.link };
+  } catch {
+    return { ok: false, error: "The server did not respond." };
+  }
+}
+
 function MiniDays({ current, target }: { current: number; target: number }) {
   const met = current >= target;
   const pct = Math.min(100, Math.round((Math.max(0, current) / Math.max(1, target)) * 100));
@@ -128,8 +150,11 @@ function RosterFlags({ u }: { u: RosterRow }) {
   return (
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
       {notSyncing ? (
-        <span className="op-badge out" title="Has a phone, but it has not synced for 24 hours.">
-          Not syncing
+        <span
+          className="op-badge out"
+          title="Has a phone, but the phone has not checked in with the server for 24 hours on a weekday."
+        >
+          No phone check-in 24 h
         </span>
       ) : null}
       {mock ? (
@@ -316,6 +341,33 @@ export default function AdminClient({
       return;
     }
     setActionMsg(`Marked ${label} as Out.`);
+    await load({ quiet: true });
+  }
+
+  async function sendReminder(u: RosterRow) {
+    const label = u.name ?? u.email;
+    setBusyUserId(u.id);
+    setActionMsg(null);
+    const res = await adminNudge(u.id);
+    setBusyUserId(null);
+    if (!res.ok) {
+      setActionMsg(res.error || "Could not send the reminder.");
+      return;
+    }
+    const link = res.link ?? "";
+    if (res.status === "sent" && res.kind === "update") {
+      setActionMsg(`Update reminder with the download link sent to ${label}.`);
+    } else if (res.status === "sent") {
+      setActionMsg(`Reminder sent to ${label}'s phone. It shows when the phone is online.`);
+    } else if (res.status === "no_phone") {
+      setActionMsg(`${label} has no phone registered, so there is nothing to remind.`);
+    } else if (res.status === "unavailable") {
+      setActionMsg("Push notifications are not set up on the server.");
+    } else {
+      setActionMsg(
+        `No reply from ${label}'s phone. The app may be uninstalled or its data cleared. Send them this link: ${link}`,
+      );
+    }
     await load({ quiet: true });
   }
 
@@ -664,6 +716,16 @@ export default function AdminClient({
                                   onClick={() => void markAsOut(u)}
                                 >
                                   {busyUserId === u.id ? "Working..." : stale ? "Clear In status" : "Mark as Out"}
+                                </button>
+                              ) : null}
+                              {u.notSyncing ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  disabled={busyUserId === u.id}
+                                  onClick={() => void sendReminder(u)}
+                                >
+                                  {busyUserId === u.id ? "Working..." : "Send reminder"}
                                 </button>
                               ) : null}
                               <a className="btn btn-secondary btn-sm" href={`/admin/people/${u.id}`}>

@@ -67,7 +67,7 @@ export function isNoRecentSync(
 }
 
 /**
- * Roster "Not syncing": the person has a phone (not revoked) but none synced in 24 hours.
+ * Roster "No phone check-in 24 h": the person has a phone (not revoked) but no authenticated call from any phone in 24 hours.
  * Weekdays only (policy timezone), so a quiet weekend is not flagged.
  */
 export function isNotSyncing(

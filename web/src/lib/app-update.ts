@@ -26,6 +26,33 @@ export function shouldSendDailyAppUpdate(
   return true;
 }
 
+export type NudgeDevice = { fcmToken: string | null; appVersionCode: number | null };
+
+export type NudgePlan = {
+  /** Current app: send "open the app". */
+  openTokens: string[];
+  /** Older app: send the update push with the download link. */
+  updateTokens: string[];
+};
+
+/**
+ * Who gets a nudge and what they get. Phones with no FCM token are left out:
+ * FCM dropped the token, which happens after an uninstall or a data clear.
+ */
+export function planNudge(devices: NudgeDevice[], publishedVersionCode: number | null | undefined): NudgePlan {
+  const published = publishedVersionCode ?? 0;
+  const openTokens = new Set<string>();
+  const updateTokens = new Set<string>();
+  for (const d of devices) {
+    const token = d.fcmToken;
+    if (!token || token.length <= 20) continue;
+    const outdated = published > 0 && d.appVersionCode != null && d.appVersionCode < published;
+    if (outdated) updateTokens.add(token);
+    else openTokens.add(token);
+  }
+  return { openTokens: [...openTokens], updateTokens: [...updateTokens] };
+}
+
 export function downloadPageUrl(): string {
   const configured = process.env.NEXT_PUBLIC_APP_URL?.trim() || process.env.APP_ORIGIN?.trim() || "";
   const base = (configured || "https://office-presence-psi.vercel.app").replace(/\/$/, "");
