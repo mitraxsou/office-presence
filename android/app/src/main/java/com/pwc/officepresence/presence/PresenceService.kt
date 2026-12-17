@@ -62,8 +62,9 @@ class PresenceService : Service() {
         val cb = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
-                recordSample(loc)
-                uploadAsync()
+                val entered = recordSample(loc)
+                // Entry is immediate: upload now so the server shows In at once. Exit is not flushed early.
+                uploadAsync(flushNow = entered)
             }
         }
         callback = cb
@@ -76,7 +77,8 @@ class PresenceService : Service() {
         }
     }
 
-    private fun recordSample(loc: Location) {
+    /** Returns true when this fix moved the phone from outside to inside an office. */
+    private fun recordSample(loc: Location): Boolean {
         val rules = prefs.rules()
         val weak = loc.accuracy > rules.fenceRadiusMeters
         val wifi = currentWifi()
@@ -100,7 +102,7 @@ class PresenceService : Service() {
         if (weak) {
             val nm = getSystemService(NotificationManager::class.java)
             nm.notify(NOTIF_ID, buildNotification("Looking for the office"))
-            return
+            return false
         }
         if (office != null) {
             prefs.lastInsideFixAtMs = System.currentTimeMillis()
@@ -110,6 +112,7 @@ class PresenceService : Service() {
         // Outside sample clears the office. A later coarse exit must not keep it.
         prefs.lastReliableSampleOfficeId = office?.id.orEmpty()
         val exitWaiting = office == null && prefs.pendingExitAtMs > 0L
+        val insideBefore = prefs.lastSampleOfficeId.isNotEmpty()
         // Outside all fences while server/local cache still In with unknown office: force check_out.
         // A pending geofence exit waits for the 2 minute check instead.
         if (!exitWaiting && office == null && prefs.cachedInOffice && prefs.cachedOfficeName.isBlank()) {
@@ -150,6 +153,14 @@ class PresenceService : Service() {
             else -> "You are Out"
         }
         nm.notify(NOTIF_ID, buildNotification(text))
+        val entered = office != null && !insideBefore
+        if (entered) {
+            // Today shows In right away, before the next sync.
+            LiveStatus.publish(
+                LiveStatus.Reading(true, office?.id, officeName, System.currentTimeMillis()),
+            )
+        }
+        return entered
     }
 
     /** When OEM geofence never fires, sample enter/leave still posts a heads-up (debounced). */
@@ -190,10 +201,10 @@ class PresenceService : Service() {
      * Queue samples locally; flush to the server every ~20 min (or when the queue is large).
      * Enter/exit, Check now, and Today sync still call [PresenceRepository.uploadAndSync] immediately.
      */
-    private fun uploadAsync() {
+    private fun uploadAsync(flushNow: Boolean = false) {
         thread {
             try {
-                if (!shouldFlushSampleUpload()) return@thread
+                if (!flushNow && !shouldFlushSampleUpload()) return@thread
                 if (PresenceRepository(this).uploadPendingOnly()) {
                     prefs.lastIngestFlushAtMs = System.currentTimeMillis()
                 }

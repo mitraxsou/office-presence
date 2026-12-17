@@ -41,4 +41,15 @@ class LiveStatusTest {
         LiveStatus.publish(LiveStatus.Reading(false, null, null, 11_000L))
         assertEquals(11_000L, LiveStatus.latest.value!!.sinceMs)
     }
+
+    @Test
+    fun exitAndEnterReplaceTheReadingAtOnce() {
+        LiveStatus.publish(LiveStatus.Reading(true, "o1", "Home base", 1_000L))
+        LiveStatus.publish(LiveStatus.Reading(false, null, null, 2_000L))
+        assertFalse(LiveStatus.latest.value!!.inOffice)
+        assertEquals(2_000L, LiveStatus.latest.value!!.atMs)
+        LiveStatus.publish(LiveStatus.Reading(true, "o1", "Home base", 3_000L))
+        assertTrue(LiveStatus.latest.value!!.inOffice)
+        assertEquals(3_000L, LiveStatus.latest.value!!.sinceMs)
+    }
 }
