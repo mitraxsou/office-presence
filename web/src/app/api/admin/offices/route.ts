@@ -3,6 +3,7 @@ import { requireAdmin } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { reverseGeocode } from "@/lib/offices";
 import { parseOfficeCsv, parseOfficeInput } from "@/lib/office-input";
+import { refreshStatusForOffice } from "@/lib/office-status-refresh";
 
 export async function GET() {
   try { await requireAdmin(); } catch (res) { return res as Response; }
@@ -125,6 +126,7 @@ export async function PATCH(request: Request) {
         afterJson: office,
       },
     });
+    if (status === "inactive" && before.status !== "inactive") await refreshStatusForOffice(id);
     return NextResponse.json({ office });
   }
 
@@ -157,6 +159,7 @@ export async function PATCH(request: Request) {
       afterJson: office,
     },
   });
+  if (status === "inactive" && before.status !== "inactive") await refreshStatusForOffice(id);
   return NextResponse.json({ office });
 }
 
@@ -190,5 +193,6 @@ export async function DELETE(request: Request) {
       afterJson: office,
     },
   });
+  await refreshStatusForOffice(id);
   return NextResponse.json({ office });
 }
