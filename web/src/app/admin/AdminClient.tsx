@@ -146,7 +146,8 @@ function RosterFlags({ u }: { u: RosterRow }) {
   const mock = u.mockEventsThisMonth ?? 0;
   const ignored = u.ignoredEventsThisMonth ?? 0;
   const notSyncing = u.notSyncing === true;
-  if (!mock && !ignored && !notSyncing) return null;
+  const appMayBeRemoved = u.appMayBeRemoved === true;
+  if (!mock && !ignored && !notSyncing && !appMayBeRemoved) return null;
   return (
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
       {notSyncing ? (
@@ -155,6 +156,14 @@ function RosterFlags({ u }: { u: RosterRow }) {
           title="Has a phone, but the phone has not checked in with the server for 24 hours on a weekday."
         >
           No phone check-in 24 h
+        </span>
+      ) : null}
+      {appMayBeRemoved ? (
+        <span
+          className="op-badge out"
+          title="A phone that checked in before no longer has a push token. The app was probably uninstalled, or its data was cleared."
+        >
+          App may be uninstalled
         </span>
       ) : null}
       {mock ? (

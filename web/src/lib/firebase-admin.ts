@@ -45,13 +45,14 @@ async function sendData(
   tokens: string[],
   data: Record<string, string>,
   notification?: { title: string; body: string },
-): Promise<{ sent: number; stale: string[]; ok: string[] }> {
+): Promise<{ sent: number; stale: string[]; ok: string[]; staleCodes: Record<string, string> }> {
   const app = adminApp();
-  if (!app || tokens.length === 0) return { sent: 0, stale: [], ok: [] };
+  if (!app || tokens.length === 0) return { sent: 0, stale: [], ok: [], staleCodes: {} };
   const messaging = getMessaging(app);
   let sent = 0;
   const stale: string[] = [];
   const ok: string[] = [];
+  const staleCodes: Record<string, string> = {};
   for (let i = 0; i < tokens.length; i += 500) {
     const batch = tokens.slice(i, i + 500);
     const res = await messaging.sendEachForMulticast({
@@ -66,14 +67,51 @@ async function sendData(
     res.responses.forEach((r, idx) => {
       const token = batch[idx]!;
       if (r.success) ok.push(token);
-      else if (isStaleToken(r.error?.code ?? "")) stale.push(token);
+      else if (isStaleToken(r.error?.code ?? "")) {
+        stale.push(token);
+        staleCodes[token] = r.error?.code ?? "unknown";
+      }
     });
   }
-  return { sent, stale, ok };
+  return { sent, stale, ok, staleCodes };
 }
 
-async function clearStale(tokens: string[], userId?: string) {
+/**
+ * Keep a record that FCM dropped a phone token. The token is about to be nulled, so this is the only
+ * trace. FCM usually drops a token after an uninstall, but a data clear or a token rotation does the same,
+ * so the row states the fact (token lost, when, which phone, which code) and nothing more.
+ * Never throws: a failed audit write must not break the push.
+ */
+async function recordTokenLost(tokens: string[], userId: string | undefined, codes: Record<string, string>) {
+  try {
+    const devices = await prisma.deviceToken.findMany({
+      where: { fcmToken: { in: tokens }, ...(userId ? { userId } : {}) },
+      select: { id: true, userId: true, label: true, lastSeenAt: true, appVersionCode: true, fcmToken: true },
+    });
+    if (devices.length === 0) return;
+    await prisma.auditLog.createMany({
+      data: devices.map((d) => ({
+        actorId: null,
+        action: "device.push_token_lost",
+        targetType: "DeviceToken",
+        targetId: d.id,
+        afterJson: {
+          userId: d.userId,
+          deviceLabel: d.label,
+          lastSeenAt: d.lastSeenAt ? d.lastSeenAt.toISOString() : null,
+          appVersionCode: d.appVersionCode,
+          fcmErrorCode: codes[d.fcmToken ?? ""] ?? "unknown",
+        },
+      })),
+    });
+  } catch (e) {
+    console.warn("[firebase-admin] push_token_lost audit failed", e instanceof Error ? e.message : e);
+  }
+}
+
+async function clearStale(tokens: string[], userId?: string, codes: Record<string, string> = {}) {
   if (tokens.length === 0) return;
+  await recordTokenLost(tokens, userId, codes);
   await prisma.deviceToken.updateMany({
     where: { fcmToken: { in: tokens }, ...(userId ? { userId } : {}) },
     data: { fcmToken: null },
@@ -108,7 +146,7 @@ export async function sendForceSignOutToUser(
       : "This account is no longer available. Sign in again.");
 
   const res = await sendData(tokens, { type: "force_sign_out", reason, message });
-  await clearStale(res.stale, userId);
+  await clearStale(res.stale, userId, res.staleCodes);
   return { sent: res.sent, skipped: false };
 }
 
@@ -140,7 +178,7 @@ export async function sendPresenceCheckToActiveDevices(): Promise<{
   const tokens = [...new Set(devices.map((d) => d.fcmToken!).filter((t) => t.length > 20))];
   if (tokens.length === 0) return { sent: 0, skipped: false, considered: devices.length };
   const res = await sendData(tokens, { type: "presence_check" });
-  await clearStale(res.stale);
+  await clearStale(res.stale, undefined, res.staleCodes);
   return { sent: res.sent, skipped: false, considered: tokens.length };
 }
 
@@ -158,7 +196,7 @@ export async function sendRulesChangedToDevices(): Promise<{ sent: number; skipp
   const tokens = [...new Set(devices.map((d) => d.fcmToken!).filter((t) => t.length > 20))];
   if (tokens.length === 0) return { sent: 0, skipped: false };
   const res = await sendData(tokens, { type: "rules_changed" });
-  await clearStale(res.stale);
+  await clearStale(res.stale, undefined, res.staleCodes);
   return { sent: res.sent, skipped: false };
 }
 
@@ -196,7 +234,7 @@ export async function notifyOutdatedDevices(publishedVersionCode: number): Promi
     versionCode: String(publishedVersionCode),
     versionName,
   });
-  await clearStale(res.stale);
+  await clearStale(res.stale, undefined, res.staleCodes);
   const notifiedIds = res.ok.map((t) => byToken.get(t)!).filter(Boolean);
   if (notifiedIds.length > 0) {
     await prisma.deviceToken.updateMany({
@@ -220,7 +258,7 @@ export async function maybeNotifyDeviceUpdate(deviceId: string): Promise<void> {
     versionCode: String(published),
     versionName: policy?.appVersionName ?? "",
   });
-  await clearStale(res.stale);
+  await clearStale(res.stale, undefined, res.staleCodes);
   if (res.ok.includes(device.fcmToken)) {
     const today = dayKeyInTz(new Date(), policy?.timezone || "Asia/Kolkata");
     await prisma.deviceToken.update({
@@ -257,7 +295,7 @@ export async function remindOutdatedDevices(): Promise<{ sent: number; skipped: 
     versionCode: String(published),
     versionName: policy?.appVersionName ?? "",
   });
-  await clearStale(res.stale);
+  await clearStale(res.stale, undefined, res.staleCodes);
   const notifiedIds = res.ok.map((t) => byToken.get(t)!).filter(Boolean);
   if (notifiedIds.length > 0) {
     await prisma.deviceToken.updateMany({
@@ -291,7 +329,7 @@ export async function sendCorrectionDecided(
   const tokens = [...new Set(devices.map((d) => d.fcmToken!).filter((t) => t.length > 20))];
   if (tokens.length === 0) return { sent: 0, skipped: false };
   const res = await sendData(tokens, { type: "correction_decided", ...payload });
-  await clearStale(res.stale, userId);
+  await clearStale(res.stale, userId, res.staleCodes);
   return { sent: res.sent, skipped: false };
 }
 
@@ -330,16 +368,19 @@ export async function sendNudgeToUser(userId: string): Promise<NudgeResult> {
         versionCode: String(policy?.appVersionCode ?? 0),
         versionName: policy?.appVersionName ?? "",
       })
-    : { sent: 0, stale: [] as string[], ok: [] as string[] };
+    : { sent: 0, stale: [] as string[], ok: [] as string[], staleCodes: {} as Record<string, string> };
   const openRes = plan.openTokens.length
     ? await sendData(
         plan.openTokens,
         { type: "nudge" },
         { title: "Office Presence", body: "Open the app to keep your office days up to date." },
       )
-    : { sent: 0, stale: [] as string[], ok: [] as string[] };
+    : { sent: 0, stale: [] as string[], ok: [] as string[], staleCodes: {} as Record<string, string> };
 
-  await clearStale([...updateRes.stale, ...openRes.stale], userId);
+  await clearStale([...updateRes.stale, ...openRes.stale], userId, {
+    ...updateRes.staleCodes,
+    ...openRes.staleCodes,
+  });
   if (updateRes.sent > 0) return { status: "sent", kind: "update", link };
   if (openRes.sent > 0) return { status: "sent", kind: "open", link };
   return { status: "app_missing", link };

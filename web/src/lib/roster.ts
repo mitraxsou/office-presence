@@ -40,6 +40,8 @@ export type RosterUserRow = {
   ignoredEventsThisMonth?: number;
   /** Has a phone, but none synced in 24 hours on a weekday. */
   notSyncing?: boolean;
+  /** A phone that checked in before has no push token now. Probably uninstalled, or data cleared. */
+  appMayBeRemoved?: boolean;
   homeOfficeId?: string | null;
   teamId?: string | null;
   teamName?: string | null;
@@ -79,6 +81,16 @@ export function isNotSyncing(
   const weekday = new Intl.DateTimeFormat("en-US", { timeZone: timezone, weekday: "short" }).format(nowMs);
   if (weekday === "Sat" || weekday === "Sun") return false;
   return !deviceLastSeenAts.some((d) => d != null && nowMs - d.getTime() < NO_SYNC_MS);
+}
+
+/**
+ * True when a live (not revoked) phone has no push token but did check in before, so it once had one.
+ * FCM drops a token after an uninstall, a data clear, or a rotation, so this is a hint, not proof.
+ */
+export function isAppMayBeRemoved(
+  devices: { fcmToken: string | null; lastSeenAt: Date | null; revokedAt?: Date | null }[],
+): boolean {
+  return devices.some((d) => !d.revokedAt && d.fcmToken == null && d.lastSeenAt != null);
 }
 
 export function computeRosterStats(users: { inOffice: boolean; monthPoints: number }[], pointsTarget: number): RosterStats {
@@ -167,7 +179,7 @@ export async function adminRoster(filters: AdminRosterFilters = {}) {
     orderBy: { email: "asc" },
     include: {
       status: true,
-      deviceTokens: { where: { revokedAt: null }, select: { lastSeenAt: true, label: true } },
+      deviceTokens: { where: { revokedAt: null }, select: { lastSeenAt: true, label: true, fcmToken: true, revokedAt: true } },
       team: { select: { name: true } },
       manager: { select: { name: true, email: true } },
     },
@@ -220,6 +232,7 @@ export async function adminRoster(filters: AdminRosterFilters = {}) {
       now,
       policy.timezone,
     ),
+    appMayBeRemoved: isAppMayBeRemoved(u.deviceTokens),
     homeOfficeId: u.homeOfficeId,
     teamId: u.teamId,
     teamName: u.team?.name ?? null,
