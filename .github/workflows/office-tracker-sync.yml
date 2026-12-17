@@ -30,9 +30,10 @@ jobs:
           fi
 
       # Step 2: Office Tracker pulls the Office Presence export and fills its missing days.
-      # Runs even if step 1 failed, so one direction never blocks the other. The job still fails.
+      # Runs even if step 1 failed. continue-on-error so a missing /api/cron/presence-import does not fail the job.
       - name: Tracker pulls Office Presence
         if: ${{ !cancelled() }}
+        continue-on-error: true
         env:
           PRESENCE_SYNC_SECRET: ${{ secrets.PRESENCE_SYNC_SECRET }}
         run: |
